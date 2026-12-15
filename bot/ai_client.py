@@ -103,7 +103,7 @@ GROQ_REACTION_MODELS: list[str] = [
     "qwen/qwen3.8-27b",
 ]
 WHISPER_MODELS: list[str] = ["whisper-large-v3-turbo", "whisper-large-v3"]
-DEFAULT_GEMINI_MODELS: list[str] = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"]
+DEFAULT_GEMINI_MODELS: list[str] = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
 _MEME_TAG_RE = re.compile(r"\[MEME:([^\]]+)\]", re.IGNORECASE)
 
@@ -156,7 +156,9 @@ class AIClient:
 
     async def _get_http(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
-            self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+            self._http = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=25, sock_connect=8, sock_read=12)
+            )
         return self._http
 
     async def close(self) -> None:
