@@ -71,6 +71,7 @@ async def main() -> None:
         llm_model=config.llm_model,
         llm_vision_model=config.llm_vision_model,
         gemini_api_key=config.gemini_api_key,
+        gemini_model=config.gemini_model,
     )
     memes = MemeClient()
     debouncer = MessageDebouncer(

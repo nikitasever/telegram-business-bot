@@ -17,7 +17,7 @@ class User(Base):
     full_name: Mapped[str] = mapped_column(String(255))
     voice_mode: Mapped[str] = mapped_column(String(16), default="off", server_default="off")
     voice_speaker: Mapped[str] = mapped_column(String(16), default="dmitry", server_default="dmitry")
-    model_tier: Mapped[str] = mapped_column(String(16), default="fast", server_default="fast")
+    model_tier: Mapped[str] = mapped_column(String(16), default="smart", server_default="smart")
     memes_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     persona: Mapped[str] = mapped_column(String(32), default="assistant", server_default="assistant")
     context_cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -86,7 +86,7 @@ class OwnerSettings(Base):
     alerts_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     business_voice_mode: Mapped[str] = mapped_column(String(16), default="off", server_default="off")
     business_voice_speaker: Mapped[str] = mapped_column(String(16), default="dmitry", server_default="dmitry")
-    business_model_tier: Mapped[str] = mapped_column(String(16), default="fast", server_default="fast")
+    business_model_tier: Mapped[str] = mapped_column(String(16), default="smart", server_default="smart")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )

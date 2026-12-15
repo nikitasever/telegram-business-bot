@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -102,7 +103,7 @@ GROQ_REACTION_MODELS: list[str] = [
     "qwen/qwen3.8-27b",
 ]
 WHISPER_MODELS: list[str] = ["whisper-large-v3-turbo", "whisper-large-v3"]
-GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODELS: list[str] = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"]
 
 _MEME_TAG_RE = re.compile(r"\[MEME:([^\]]+)\]", re.IGNORECASE)
 
@@ -125,6 +126,7 @@ class AIClient:
         llm_model: str | None = None,
         llm_vision_model: str | None = None,
         gemini_api_key: str | None = None,
+        gemini_model: str | None = None,
         timeout: float = 35.0,
     ) -> None:
         self.client = AsyncGroq(api_key=api_key, timeout=timeout, max_retries=1)
@@ -145,6 +147,11 @@ class AIClient:
                 self.vision_models = [m.strip() for m in llm_vision_model.split(",") if m.strip()]
 
         self.gemini_api_key = gemini_api_key
+        self.gemini_models = (
+            [m.strip() for m in gemini_model.split(",") if m.strip()]
+            if gemini_model
+            else list(DEFAULT_GEMINI_MODELS)
+        )
         self._http: aiohttp.ClientSession | None = None
 
     async def _get_http(self) -> aiohttp.ClientSession:
@@ -281,6 +288,36 @@ class AIClient:
         if chat_history:
             messages.extend(chat_history)
         messages.append({"role": "user", "content": user_message})
+
+        if model_tier == "smart" and self.gemini_api_key:
+            for gmodel in self.gemini_models:
+                accumulated_g: list[str] = []
+                try:
+                    logger.info("Streaming Gemini model: %s", gmodel)
+                    async for token in self._gemini_stream(
+                        model=gmodel,
+                        system_prompt=system_prompt,
+                        chat_history=chat_history,
+                        user_message=user_message,
+                        max_tokens=max_tokens,
+                    ):
+                        accumulated_g.append(token)
+                        partial = clean_reply_artifacts("".join(accumulated_g))
+                        if partial:
+                            yield partial, None
+                    full_g = clean_reply_artifacts("".join(accumulated_g))
+                    if full_g:
+                        clean_text, meme_query = self.extract_meme(full_g)
+                        final = AIReply(
+                            text=clean_text or "Готово!",
+                            meme_query=meme_query if memes_enabled else None,
+                            model_used=gmodel,
+                            is_error=False,
+                        )
+                        yield final.text, final
+                        return
+                except Exception as e:
+                    logger.warning("Gemini stream %s failed: %s", gmodel, e)
 
         # Build ordered (provider_name, client, model, extra_kwargs, tok_limit) plan
         groq_plan = [
@@ -552,7 +589,32 @@ class AIClient:
                         break
             return None
 
-        order = (_try_groq, _try_primary) if model_tier == "fast" else (_try_primary, _try_groq)
+        async def _try_gemini() -> tuple[str, str] | None:
+            nonlocal last_error
+            if not self.gemini_api_key:
+                return None
+            for gmodel in self.gemini_models:
+                try:
+                    logger.info("Trying Gemini model: %s", gmodel)
+                    gemini_text = await self._gemini_generate(
+                        model=gmodel,
+                        system_prompt=system_prompt,
+                        chat_history=chat_history,
+                        user_message=user_message,
+                        images_base64=None,
+                        max_tokens=max_tokens,
+                    )
+                    return gemini_text, gmodel
+                except Exception as e:
+                    last_error = e
+                    logger.warning("Gemini model %s failed: %s", gmodel, e)
+            return None
+
+        order = (
+            (_try_groq, _try_primary, _try_gemini)
+            if model_tier == "fast"
+            else (_try_gemini, _try_primary, _try_groq)
+        )
         for runner in order:
             res = await runner()
             if res is not None:
@@ -560,21 +622,6 @@ class AIClient:
 
         if fallback_glitched:
             return fallback_glitched
-
-        # 3. Optional Gemini REST fallback
-        if self.gemini_api_key:
-            try:
-                gemini_text = await self._gemini_fallback(
-                    system_prompt=system_prompt,
-                    chat_history=chat_history,
-                    user_message=user_message,
-                    images_base64=None,
-                    max_tokens=max_tokens,
-                )
-                return gemini_text, GEMINI_FALLBACK_MODEL
-            except Exception as e:
-                last_error = e
-                logger.warning("Gemini fallback failed: %s", e)
 
         raise last_error or RuntimeError("No AI model succeeded")
 
@@ -608,7 +655,25 @@ class AIClient:
 
         last_error: Exception | None = None
 
-        # 1. Primary provider vision models (e.g. nvidia/nemotron-3.5-super-vl:free on OpenRouter)
+        # 0. Gemini native multimodal first if GEMINI_API_KEY is configured
+        if self.gemini_api_key:
+            for gmodel in self.gemini_models:
+                try:
+                    logger.info("Trying Gemini vision model: %s (%d images)", gmodel, len(images_base64[:3]))
+                    gemini_text = await self._gemini_generate(
+                        model=gmodel,
+                        system_prompt=system_prompt,
+                        chat_history=chat_history,
+                        user_message=prompt,
+                        images_base64=images_base64[:3],
+                        max_tokens=max_tokens,
+                    )
+                    return gemini_text, gmodel
+                except Exception as e:
+                    last_error = e
+                    logger.warning("Gemini vision %s failed: %s", gmodel, e)
+
+        # 1. Primary provider vision models (e.g. meta/muse-ember-1.1:free, nvidia/nemotron-3.5-super-vl:free)
         if self.primary and self.vision_models:
             extra = self._primary_extra_kwargs()
             vision_max_tokens = max(max_tokens, 2500) if extra else max_tokens
@@ -646,20 +711,9 @@ class AIClient:
                 last_error = e
                 logger.warning("Groq vision model %s failed: %s", model, e)
 
-        # 3. Optional Gemini vision fallback
-        if self.gemini_api_key:
-            gemini_text = await self._gemini_fallback(
-                system_prompt=system_prompt,
-                chat_history=chat_history,
-                user_message=prompt,
-                images_base64=images_base64[:3],
-                max_tokens=max_tokens,
-            )
-            return gemini_text, GEMINI_FALLBACK_MODEL
-
         raise last_error or RuntimeError("No vision model succeeded")
 
-    async def _gemini_fallback(
+    def _build_gemini_payload(
         self,
         *,
         system_prompt: str,
@@ -667,12 +721,7 @@ class AIClient:
         user_message: str,
         images_base64: list[str] | None,
         max_tokens: int,
-    ) -> str:
-        """Async Gemini REST fallback (requires only aiohttp, zero extra SDK dependencies)."""
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{GEMINI_FALLBACK_MODEL}:generateContent?key={self.gemini_api_key}"
-        )
+    ) -> dict:
         contents: list[dict] = []
         if chat_history:
             for turn in chat_history[-12:]:
@@ -684,11 +733,34 @@ class AIClient:
             user_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
         contents.append({"role": "user", "parts": user_parts})
 
-        payload = {
+        return {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
             "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.7},
         }
+
+    async def _gemini_generate(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        chat_history: list[dict[str, str]] | None,
+        user_message: str,
+        images_base64: list[str] | None,
+        max_tokens: int,
+    ) -> str:
+        """Async Gemini REST completion (supports gemini-4-hydrogen / gemini-3.8-flash / gemini-2.5-flash)."""
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent?key={self.gemini_api_key}"
+        )
+        payload = self._build_gemini_payload(
+            system_prompt=system_prompt,
+            chat_history=chat_history,
+            user_message=user_message,
+            images_base64=images_base64,
+            max_tokens=max_tokens,
+        )
         http = await self._get_http()
         async with http.post(url, json=payload) as resp:
             if resp.status != 200:
@@ -699,7 +771,52 @@ class AIClient:
             if not candidates:
                 raise RuntimeError("Gemini returned no candidates")
             parts = candidates[0].get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts).strip()
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
             if not text:
                 raise RuntimeError("Gemini returned empty text")
             return text
+
+    async def _gemini_stream(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        chat_history: list[dict[str, str]] | None,
+        user_message: str,
+        max_tokens: int,
+    ) -> AsyncIterator[str]:
+        """Async Gemini SSE streaming via streamGenerateContent?alt=sse."""
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:streamGenerateContent?alt=sse&key={self.gemini_api_key}"
+        )
+        payload = self._build_gemini_payload(
+            system_prompt=system_prompt,
+            chat_history=chat_history,
+            user_message=user_message,
+            images_base64=None,
+            max_tokens=max_tokens,
+        )
+        http = await self._get_http()
+        async with http.post(url, json=payload) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Gemini stream HTTP {resp.status}: {body[:200]}")
+            async for raw_line in resp.content:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                if not payload_str or payload_str == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    continue
+                for cand in chunk.get("candidates") or []:
+                    for part in cand.get("content", {}).get("parts", []):
+                        if part.get("thought"):
+                            continue
+                        text = part.get("text")
+                        if text:
+                            yield text

@@ -6,8 +6,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DEFAULT_LLM_BASE_URL = "https://api.groq.com/openai/v1"
-DEFAULT_LLM_MODEL = "openai/gpt-oss-120b,qwen/qwen3.8-27b"
-DEFAULT_VISION_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+DEFAULT_LLM_MODEL = "meta/muse-ember-1.1:free,nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-super-vl:free"
+DEFAULT_VISION_MODEL = "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen,gemini-3.8-flash,gemini-2.5-flash"
 
 
 def _parse_int_set(raw: str | None) -> frozenset[int]:
@@ -59,6 +60,7 @@ class Config:
     llm_vision_model: str = DEFAULT_VISION_MODEL
     admin_ids: frozenset[int] = field(default_factory=frozenset)
     gemini_api_key: str | None = None
+    gemini_model: str = DEFAULT_GEMINI_MODEL
     business_auto_pause_minutes: int = 30
     business_debounce_seconds: float = 4.0
     business_debounce_max_seconds: float = 12.0
@@ -89,6 +91,7 @@ class Config:
 
         admin_ids = _parse_int_set(os.getenv("ADMIN_IDS"))
         gemini_api_key = os.getenv("GEMINI_API_KEY") or None
+        gemini_model = (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
 
         default_voice_mode = (os.getenv("DEFAULT_VOICE_MODE") or "off").strip().lower()
         if default_voice_mode not in {"off", "short", "always"}:
@@ -108,6 +111,7 @@ class Config:
             llm_vision_model=llm_vision_model,
             admin_ids=admin_ids,
             gemini_api_key=gemini_api_key,
+            gemini_model=gemini_model,
             business_auto_pause_minutes=_parse_positive_int(
                 os.getenv("BUSINESS_AUTO_PAUSE_MINUTES"), 30, "BUSINESS_AUTO_PAUSE_MINUTES"
             ),
