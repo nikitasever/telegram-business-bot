@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import AsyncIterator
 
@@ -103,7 +104,8 @@ GROQ_REACTION_MODELS: list[str] = [
     "qwen/qwen3.8-27b",
 ]
 WHISPER_MODELS: list[str] = ["whisper-large-v3-turbo", "whisper-large-v3"]
-DEFAULT_GEMINI_MODELS: list[str] = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+DEFAULT_GEMINI_MODELS: list[str] = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+MODEL_COOLDOWN_SEC = 120.0
 
 _MEME_TAG_RE = re.compile(r"\[MEME:([^\]]+)\]", re.IGNORECASE)
 
@@ -153,6 +155,14 @@ class AIClient:
             else list(DEFAULT_GEMINI_MODELS)
         )
         self._http: aiohttp.ClientSession | None = None
+        self._cooldown_until: dict[str, float] = {}
+
+    def _is_on_cooldown(self, model: str) -> bool:
+        until = self._cooldown_until.get(model, 0.0)
+        return time.monotonic() < until
+
+    def _mark_cooldown(self, model: str, seconds: float = MODEL_COOLDOWN_SEC) -> None:
+        self._cooldown_until[model] = time.monotonic() + seconds
 
     async def _get_http(self) -> aiohttp.ClientSession:
         if self._http is None or self._http.closed:
@@ -293,6 +303,8 @@ class AIClient:
 
         if model_tier == "smart" and self.gemini_api_key:
             for gmodel in self.gemini_models:
+                if self._is_on_cooldown(gmodel):
+                    continue
                 accumulated_g: list[str] = []
                 try:
                     logger.info("Streaming Gemini model: %s", gmodel)
@@ -319,7 +331,8 @@ class AIClient:
                         yield final.text, final
                         return
                 except Exception as e:
-                    logger.warning("Gemini stream %s failed: %s", gmodel, e)
+                    self._mark_cooldown(gmodel)
+                    logger.warning("Gemini stream %s failed (cooldown %ds): %s", gmodel, int(MODEL_COOLDOWN_SEC), e)
 
         # Build ordered (provider_name, client, model, extra_kwargs, tok_limit) plan
         groq_plan = [
@@ -596,6 +609,8 @@ class AIClient:
             if not self.gemini_api_key:
                 return None
             for gmodel in self.gemini_models:
+                if self._is_on_cooldown(gmodel):
+                    continue
                 try:
                     logger.info("Trying Gemini model: %s", gmodel)
                     gemini_text = await self._gemini_generate(
@@ -609,7 +624,8 @@ class AIClient:
                     return gemini_text, gmodel
                 except Exception as e:
                     last_error = e
-                    logger.warning("Gemini model %s failed: %s", gmodel, e)
+                    self._mark_cooldown(gmodel)
+                    logger.warning("Gemini model %s failed (cooldown %ds): %s", gmodel, int(MODEL_COOLDOWN_SEC), e)
             return None
 
         order = (
@@ -660,6 +676,8 @@ class AIClient:
         # 0. Gemini native multimodal first if GEMINI_API_KEY is configured
         if self.gemini_api_key:
             for gmodel in self.gemini_models:
+                if self._is_on_cooldown(gmodel):
+                    continue
                 try:
                     logger.info("Trying Gemini vision model: %s (%d images)", gmodel, len(images_base64[:3]))
                     gemini_text = await self._gemini_generate(
@@ -673,7 +691,8 @@ class AIClient:
                     return gemini_text, gmodel
                 except Exception as e:
                     last_error = e
-                    logger.warning("Gemini vision %s failed: %s", gmodel, e)
+                    self._mark_cooldown(gmodel)
+                    logger.warning("Gemini vision %s failed (cooldown %ds): %s", gmodel, int(MODEL_COOLDOWN_SEC), e)
 
         # 1. Primary provider vision models (e.g. meta/muse-ember-1.1:free, nvidia/nemotron-3.5-super-vl:free)
         if self.primary and self.vision_models:

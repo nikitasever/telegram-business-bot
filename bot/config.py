@@ -8,7 +8,7 @@ load_dotenv()
 DEFAULT_LLM_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_LLM_MODEL = "meta/muse-ember-1.1:free,nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-super-vl:free"
 DEFAULT_VISION_MODEL = "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free"
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen,gemini-3.5-flash-lite"
 
 
 def _parse_int_set(raw: str | None) -> frozenset[int]:
