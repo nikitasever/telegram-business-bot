@@ -1,186 +1,319 @@
-"""Utilities for extracting content from various media types."""
+"""Unified media extraction utilities with single-download video handling and non-blocking parsing."""
 
 import asyncio
 import base64
 import io
 import logging
+import os
 import tempfile
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from aiogram import Bot
 from aiogram.types import Message
 
+if TYPE_CHECKING:
+    from bot.ai_client import AIClient
+
 logger = logging.getLogger(__name__)
 
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API limit (20 MB)
+MAX_DOC_CHARS = 5000
+FFMPEG_TIMEOUT_SEC = 25
 
-async def get_image_base64(message: Message, bot: Bot) -> str | None:
-    """Download photo from message and return as base64 string."""
+
+@dataclass
+class ExtractedContent:
+    full_text: str
+    images_base64: list[str] = field(default_factory=list)
+    media_type: str | None = None
+    file_id: str | None = None
+    file_name: str | None = None
+
+
+def detect_media(message: Message) -> tuple[str | None, str | None, str | None]:
+    if message.photo:
+        return "photo", message.photo[-1].file_id, None
+    if message.video:
+        return "video", message.video.file_id, message.video.file_name
+    if message.voice:
+        return "voice", message.voice.file_id, None
+    if message.audio:
+        return "audio", message.audio.file_id, message.audio.file_name
+    if message.video_note:
+        return "video", message.video_note.file_id, None
+    if message.document:
+        return "document", message.document.file_id, message.document.file_name
+    return None, None, None
+
+
+async def _download_file_bytes(bot: Bot, file_id: str, file_size: int | None = None) -> bytes | None:
+    if file_size and file_size > MAX_DOWNLOAD_BYTES:
+        logger.warning("Skipping file %s: size %d exceeds 20MB limit", file_id, file_size)
+        return None
     try:
-        photo = None
-        if message.photo:
-            photo = message.photo[-1]
-            logger.info("Got photo, file_id: %s", photo.file_id)
-        elif message.document and message.document.mime_type and message.document.mime_type.startswith("image/"):
-            photo = message.document
-            logger.info("Got image document, file_id: %s", photo.file_id)
-
-        if not photo:
-            return None
-
-        file = await bot.get_file(photo.file_id)
+        file = await bot.get_file(file_id)
         buffer = io.BytesIO()
         await bot.download_file(file.file_path, buffer)
-        data = base64.b64encode(buffer.getvalue()).decode("utf-8")
-        logger.info("Image downloaded, base64 length: %d", len(data))
-        return data
+        return buffer.getvalue()
     except Exception as e:
-        logger.error("Failed to download image: %s", e, exc_info=True)
+        logger.error("Failed to download file %s: %s", file_id, e, exc_info=True)
         return None
 
 
-async def get_audio_bytes(message: Message, bot: Bot) -> tuple[bytes, str] | tuple[None, None]:
-    """Download voice/audio from message and return (bytes, filename)."""
+async def _extract_frames_from_path(video_path: str, max_frames: int = 3) -> list[str]:
+    """Extract evenly spaced JPEG keyframes from a local video file."""
+    frames: list[str] = []
     try:
-        if message.voice:
-            file = await bot.get_file(message.voice.file_id)
-            filename = "voice.ogg"
-        elif message.audio:
-            file = await bot.get_file(message.audio.file_id)
-            filename = message.audio.file_name or "audio.mp3"
-        elif message.video_note:
-            file = await bot.get_file(message.video_note.file_id)
-            filename = "video_note.mp4"
-        else:
-            return None, None
-
-        buffer = io.BytesIO()
-        await bot.download_file(file.file_path, buffer)
-        logger.info("Audio downloaded: %s, size: %d bytes", filename, buffer.tell())
-        return buffer.getvalue(), filename
-    except Exception as e:
-        logger.error("Failed to download audio: %s", e, exc_info=True)
-        return None, None
-
-
-async def get_video_frames_base64(message: Message, bot: Bot, max_frames: int = 3) -> list[str]:
-    """Extract key frames from video and return as base64 strings."""
-    try:
-        video = None
-        if message.video:
-            video = message.video
-        elif message.video_note:
-            video = message.video_note
-        elif message.document and message.document.mime_type and message.document.mime_type.startswith("video/"):
-            video = message.document
-
-        if not video:
-            return []
-
-        file = await bot.get_file(video.file_id)
-        buffer = io.BytesIO()
-        await bot.download_file(file.file_path, buffer)
-
-        # Save to temp file for ffmpeg
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
-            tmp.write(buffer.getvalue())
-            tmp_path = tmp.name
-
-        frames = []
-        # Extract frames at evenly spaced intervals
-        duration_cmd = await asyncio.create_subprocess_exec(
-            "ffprobe", "-v", "error", "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", tmp_path,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        probe = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            video_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await duration_cmd.communicate()
+        stdout, _ = await asyncio.wait_for(probe.communicate(), timeout=10)
         try:
-            duration = float(stdout.decode().strip())
+            duration = max(0.5, float(stdout.decode().strip()))
         except (ValueError, AttributeError):
-            duration = 10.0
+            duration = 6.0
 
         intervals = [duration * i / (max_frames + 1) for i in range(1, max_frames + 1)]
-
-        for t in intervals:
-            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as frame_tmp:
-                frame_path = frame_tmp.name
-
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-ss", str(t), "-i", tmp_path,
-                "-frames:v", "1", "-q:v", "5", "-y", frame_path,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            await proc.communicate()
-
+        for ts in intervals:
+            frame_path = ""
             try:
-                with open(frame_path, "rb") as f:
-                    frame_data = f.read()
-                    if frame_data:
-                        frames.append(base64.b64encode(frame_data).decode("utf-8"))
-            except FileNotFoundError:
-                pass
+                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as frame_tmp:
+                    frame_path = frame_tmp.name
 
-            # Cleanup frame
-            import os
-            try:
-                os.unlink(frame_path)
-            except OSError:
-                pass
+                proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-y",
+                    "-ss",
+                    f"{ts:.2f}",
+                    "-i",
+                    video_path,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(1024,iw)':-2",
+                    "-q:v",
+                    "5",
+                    frame_path,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT_SEC)
 
-        # Cleanup video
-        import os
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-        logger.info("Extracted %d frames from video", len(frames))
-        return frames
-
+                if os.path.exists(frame_path):
+                    with open(frame_path, "rb") as f:
+                        data = f.read()
+                    if data:
+                        frames.append(base64.b64encode(data).decode("utf-8"))
+            finally:
+                if frame_path:
+                    try:
+                        os.unlink(frame_path)
+                    except OSError:
+                        pass
     except Exception as e:
         logger.error("Failed to extract video frames: %s", e, exc_info=True)
-        return []
+    return frames
 
 
-async def get_document_text(message: Message, bot: Bot) -> str | None:
-    """Extract text from PDF or DOCX documents."""
+async def _extract_audio_ogg_from_video(video_path: str) -> bytes | None:
+    """Extract compressed audio track from a video/video_note for Whisper."""
+    audio_path = ""
     try:
-        doc = message.document
-        if not doc or not doc.mime_type:
-            return None
+        with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
+            audio_path = tmp.name
 
-        file = await bot.get_file(doc.file_id)
-        buffer = io.BytesIO()
-        await bot.download_file(file.file_path, buffer)
-        buffer.seek(0)
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-i",
+            video_path,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "24k",
+            audio_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT_SEC)
+        if proc.returncode == 0 and os.path.exists(audio_path):
+            with open(audio_path, "rb") as f:
+                data = f.read()
+            return data if data else None
+    except Exception as e:
+        logger.debug("Video audio extraction skipped: %s", e)
+    finally:
+        if audio_path:
+            try:
+                os.unlink(audio_path)
+            except OSError:
+                pass
+    return None
 
+
+def _extract_pdf_text_sync(raw_bytes: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        from PyPDF2 import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    text_parts = [(page.extract_text() or "") for page in reader.pages[:20]]
+    text = "\n".join(text_parts).strip()
+    return text[:MAX_DOC_CHARS]
+
+
+def _extract_docx_text_sync(raw_bytes: bytes) -> str:
+    from docx import Document
+
+    doc = Document(io.BytesIO(raw_bytes))
+    text = "\n".join(p.text for p in doc.paragraphs).strip()
+    return text[:MAX_DOC_CHARS]
+
+
+async def extract_document_text(message: Message, bot: Bot) -> str | None:
+    """Download and extract text from PDF, DOCX, or plain text document without blocking event loop."""
+    doc = message.document
+    if not doc or not doc.mime_type:
+        return None
+
+    raw_bytes = await _download_file_bytes(bot, doc.file_id, doc.file_size)
+    if not raw_bytes:
+        return None
+
+    try:
         if doc.mime_type == "application/pdf":
-            return _extract_pdf_text(buffer)
-        elif doc.mime_type in (
+            return await asyncio.to_thread(_extract_pdf_text_sync, raw_bytes)
+        if doc.mime_type in (
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/msword",
         ):
-            return _extract_docx_text(buffer)
-        elif doc.mime_type.startswith("text/"):
-            return buffer.read().decode("utf-8", errors="replace")[:5000]
-
-        return None
+            return await asyncio.to_thread(_extract_docx_text_sync, raw_bytes)
+        if doc.mime_type.startswith("text/") or doc.mime_type in (
+            "application/json",
+            "application/xml",
+            "application/javascript",
+        ):
+            return raw_bytes.decode("utf-8", errors="replace")[:MAX_DOC_CHARS]
     except Exception as e:
-        logger.error("Failed to extract document text: %s", e, exc_info=True)
-        return None
+        logger.error("Failed to parse document %s: %s", doc.file_name, e, exc_info=True)
+    return None
 
 
-def _extract_pdf_text(buffer: io.BytesIO) -> str:
-    from PyPDF2 import PdfReader
-    reader = PdfReader(buffer)
-    text_parts = []
-    for page in reader.pages[:20]:  # max 20 pages
-        text_parts.append(page.extract_text() or "")
-    text = "\n".join(text_parts).strip()
-    return text[:5000] if text else ""
+async def extract_message_content(
+    message: Message, bot: Bot, ai: "AIClient"
+) -> ExtractedContent:
+    """
+    Extract text, images, video frames + speech, voice transcripts, or document text
+    from any Telegram message with single-download media handling.
+    """
+    text = (message.text or message.caption or "").strip()
+    media_type, file_id, file_name = detect_media(message)
+    images_base64: list[str] = []
+    extra_parts: list[str] = []
 
+    # 1. Photo or image document
+    if message.photo:
+        raw = await _download_file_bytes(bot, message.photo[-1].file_id, message.photo[-1].file_size)
+        if raw:
+            images_base64.append(base64.b64encode(raw).decode("utf-8"))
+    elif (
+        message.document
+        and message.document.mime_type
+        and message.document.mime_type.startswith("image/")
+    ):
+        raw = await _download_file_bytes(bot, message.document.file_id, message.document.file_size)
+        if raw:
+            images_base64.append(base64.b64encode(raw).decode("utf-8"))
 
-def _extract_docx_text(buffer: io.BytesIO) -> str:
-    from docx import Document
-    doc = Document(buffer)
-    text_parts = [p.text for p in doc.paragraphs]
-    text = "\n".join(text_parts).strip()
-    return text[:5000] if text else ""
+    # 2. Voice or audio
+    elif message.voice or message.audio:
+        obj = message.voice or message.audio
+        filename = "voice.ogg" if message.voice else (message.audio.file_name or "audio.mp3")
+        raw = await _download_file_bytes(bot, obj.file_id, obj.file_size)
+        if raw:
+            transcript = await ai.transcribe_audio(raw, filename)
+            if transcript:
+                extra_parts.append(f"[Голосовое сообщение]: {transcript}")
+
+    # 3. Video / video_note / video document (downloaded ONCE)
+    elif (
+        message.video
+        or message.video_note
+        or (
+            message.document
+            and message.document.mime_type
+            and message.document.mime_type.startswith("video/")
+        )
+    ):
+        video_obj = message.video or message.video_note or message.document
+        raw = await _download_file_bytes(bot, video_obj.file_id, video_obj.file_size)
+        if raw:
+            tmp_video_path = ""
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+                    tmp.write(raw)
+                    tmp_video_path = tmp.name
+
+                frames_task = asyncio.create_task(_extract_frames_from_path(tmp_video_path, max_frames=3))
+                audio_task = (
+                    asyncio.create_task(_extract_audio_ogg_from_video(tmp_video_path))
+                    if message.video_note or message.video
+                    else None
+                )
+
+                frames = await frames_task
+                if frames:
+                    images_base64.extend(frames)
+                    extra_parts.append(f"[Видео: извлечено {len(frames)} кадров для анализа]")
+
+                if audio_task:
+                    audio_ogg = await audio_task
+                    if audio_ogg:
+                        transcript = await ai.transcribe_audio(audio_ogg, "video_audio.ogg")
+                        if transcript:
+                            label = "Речь из видеосообщения" if message.video_note else "Речь из видео"
+                            extra_parts.append(f"[{label}]: {transcript}")
+            finally:
+                if tmp_video_path:
+                    try:
+                        os.unlink(tmp_video_path)
+                    except OSError:
+                        pass
+
+    # 4. Non-image, non-video document (PDF, DOCX, TXT, JSON, etc.)
+    elif message.document:
+        doc_text = await extract_document_text(message, bot)
+        if doc_text:
+            doc_title = f" ({message.document.file_name})" if message.document.file_name else ""
+            extra_parts.append(f"[Содержимое документа{doc_title}]:\n{doc_text}")
+
+    blocks = []
+    if extra_parts:
+        blocks.append("\n".join(extra_parts))
+    if text:
+        blocks.append(text)
+    full_text = "\n\n".join(blocks).strip()
+
+    return ExtractedContent(
+        full_text=full_text,
+        images_base64=images_base64,
+        media_type=media_type,
+        file_id=file_id,
+        file_name=file_name,
+    )

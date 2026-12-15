@@ -1,130 +1,146 @@
 import logging
 
 from aiogram import Bot, Router
-from aiogram.types import BufferedInputFile, Message, URLInputFile
+from aiogram.types import BusinessConnection, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.ai_client import AIClient
-from bot.db.repo import get_chat_context, get_or_create_user, save_message
-from bot.media import get_audio_bytes, get_document_text, get_image_base64, get_video_frames_base64
-from bot.memes import download_meme, fetch_meme_url
-from bot.tts import text_to_speech
+from bot.config import Config
+from bot.db.models import BusinessConnectionState
+from bot.db.repo import (
+    get_business_connection,
+    is_business_chat_paused,
+    pause_business_chat,
+    save_message,
+    upsert_business_connection,
+)
+from bot.memes import MemeClient
+from bot.services.conversation import process_incoming_message
 
 router = Router()
 logger = logging.getLogger(__name__)
 
 
-def _detect_media(message: Message) -> tuple[str | None, str | None, str | None]:
-    if message.photo:
-        return "photo", message.photo[-1].file_id, None
-    if message.video:
-        return "video", message.video.file_id, message.video.file_name
-    if message.voice:
-        return "voice", message.voice.file_id, None
-    if message.audio:
-        return "audio", message.audio.file_id, message.audio.file_name
-    if message.video_note:
-        return "video", message.video_note.file_id, None
-    if message.document:
-        return "document", message.document.file_id, message.document.file_name
-    return None, None, None
+async def _resolve_connection(
+    session: AsyncSession, bot: Bot, connection_id: str
+) -> BusinessConnectionState | None:
+    conn = await get_business_connection(session, connection_id)
+    if conn is not None:
+        return conn
+    try:
+        tg_conn = await bot.get_business_connection(connection_id)
+        return await upsert_business_connection(
+            session=session,
+            connection_id=tg_conn.id,
+            owner_user_id=tg_conn.user.id,
+            user_chat_id=tg_conn.user_chat_id,
+            is_enabled=tg_conn.is_enabled,
+            can_reply=tg_conn.can_reply,
+        )
+    except Exception as e:
+        logger.warning("Failed to fetch business connection %s: %s", connection_id, e)
+        return None
+
+
+@router.business_connection()
+async def handle_business_connection(
+    connection: BusinessConnection, session: AsyncSession
+) -> None:
+    await upsert_business_connection(
+        session=session,
+        connection_id=connection.id,
+        owner_user_id=connection.user.id,
+        user_chat_id=connection.user_chat_id,
+        is_enabled=connection.is_enabled,
+        can_reply=connection.can_reply,
+    )
+    logger.info(
+        "Business connection %s updated: owner=%s enabled=%s can_reply=%s",
+        connection.id,
+        connection.user.id,
+        connection.is_enabled,
+        connection.can_reply,
+    )
 
 
 @router.business_message()
 async def handle_business_message(
-    message: Message, session: AsyncSession, ai: AIClient, bot: Bot
-):
-    text = message.text or message.caption or ""
-    image_base64 = None
-    extra_context = ""
-    media_type, file_id, file_name = _detect_media(message)
-
-    image_base64 = await get_image_base64(message, bot)
-
-    if message.voice or message.audio:
-        audio_data, filename = await get_audio_bytes(message, bot)
-        if audio_data:
-            transcription = await ai.transcribe_audio(audio_data, filename)
-            if transcription:
-                extra_context += f"[Голосовое сообщение]: {transcription}\n"
-
-    if message.video or message.video_note or (
-        message.document and message.document.mime_type and message.document.mime_type.startswith("video/")
-    ):
-        audio_data, filename = await get_audio_bytes(message, bot) if message.video_note else (None, None)
-        frames = await get_video_frames_base64(message, bot)
-        if frames:
-            image_base64 = frames[0]
-            extra_context += f"[Видео: извлечено {len(frames)} кадров для анализа]\n"
-
-    if message.document and not image_base64:
-        doc_text = await get_document_text(message, bot)
-        if doc_text:
-            extra_context += f"[Содержимое документа]:\n{doc_text}\n"
-
-    if message.video_note:
-        audio_data, filename = await get_audio_bytes(message, bot)
-        if audio_data:
-            transcription = await ai.transcribe_audio(audio_data, filename)
-            if transcription:
-                extra_context += f"[Речь из видеосообщения]: {transcription}\n"
-
-    full_message = ""
-    if extra_context:
-        full_message += extra_context.strip() + "\n\n"
-    if text:
-        full_message += text
-    full_message = full_message.strip()
-
-    logger.info(
-        "Business message from %s: text=%s, has_image=%s, extra=%s, media=%s",
-        message.from_user.id, bool(text), bool(image_base64), bool(extra_context), media_type,
-    )
-
-    if not full_message and not image_base64:
+    message: Message,
+    session: AsyncSession,
+    ai: AIClient,
+    bot: Bot,
+    memes: MemeClient,
+    config: Config,
+) -> None:
+    if not message.from_user or message.from_user.is_bot:
         return
 
-    await get_or_create_user(
+    conn_id = message.business_connection_id
+    if not conn_id:
+        return
+
+    conn = await _resolve_connection(session, bot, conn_id)
+    if conn is None or not conn.is_enabled or not conn.can_reply:
+        logger.debug("Business connection %s inactive or cannot reply; skipping", conn_id)
+        return
+
+    peer_chat_id = message.chat.id
+
+    # Owner manually wrote to the client: record in chat history & auto-pause bot in this chat
+    if message.from_user.id == conn.owner_user_id:
+        owner_text = (message.text or message.caption or "").strip()
+        if owner_text:
+            await save_message(
+                session=session,
+                telegram_id=peer_chat_id,
+                text="",
+                bot_reply=owner_text,
+                role="owner",
+                is_business=True,
+                is_error=False,
+            )
+        if config.business_auto_pause_minutes > 0:
+            await pause_business_chat(
+                session,
+                peer_chat_id,
+                minutes=config.business_auto_pause_minutes,
+            )
+            logger.info(
+                "Owner replied manually in business chat %s; paused bot for %d min",
+                peer_chat_id,
+                config.business_auto_pause_minutes,
+            )
+        return
+
+    if await is_business_chat_paused(session, peer_chat_id):
+        logger.info("Business chat %s is paused; skipping auto-reply", peer_chat_id)
+        return
+
+    peer_full_name = (
+        message.chat.full_name
+        or message.from_user.full_name
+        or "Клиент"
+    )
+    peer_username = message.chat.username or message.from_user.username
+
+    await process_incoming_message(
+        message=message,
         session=session,
-        telegram_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
+        ai=ai,
+        bot=bot,
+        memes=memes,
+        config=config,
+        is_business=True,
+        peer_id=peer_chat_id,
+        peer_username=peer_username,
+        peer_full_name=peer_full_name,
     )
 
-    chat_history = await get_chat_context(session, message.from_user.id, limit=30)
 
-    reply_text, meme_query = await ai.generate_reply(
-        user_message=full_message,
-        chat_history=chat_history,
-        image_base64=image_base64,
+@router.edited_business_message()
+async def handle_edited_business_message(message: Message) -> None:
+    logger.debug(
+        "Edited business message in chat %s (msg_id=%s) ignored",
+        message.chat.id,
+        message.message_id,
     )
-
-    await save_message(
-        session=session,
-        telegram_id=message.from_user.id,
-        text=full_message or "(медиа)",
-        bot_reply=reply_text,
-        media_type=media_type,
-        file_id=file_id,
-        file_name=file_name,
-    )
-
-    await message.answer(reply_text)
-
-    # Send meme if AI suggested one
-    if meme_query:
-        try:
-            meme_url = await fetch_meme_url(meme_query)
-            if meme_url:
-                meme_bytes = await download_meme(meme_url)
-                if meme_bytes:
-                    meme_file = BufferedInputFile(meme_bytes, filename="meme.jpg")
-                    await message.answer_photo(meme_file)
-        except Exception as e:
-            logger.warning("Failed to send meme: %s", e)
-
-    # Send voice version
-    voice_bytes = await text_to_speech(reply_text)
-    if voice_bytes:
-        voice_file = BufferedInputFile(voice_bytes, filename="reply.ogg")
-        await message.answer_voice(voice_file)

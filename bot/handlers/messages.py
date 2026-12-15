@@ -1,135 +1,136 @@
 import logging
 
-from aiogram import Bot, Router
-from aiogram.types import BufferedInputFile, Message, ReactionTypeEmoji
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatAction
+from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.ai_client import AIClient
-from bot.db.repo import get_chat_context, get_or_create_user, save_message
-from bot.media import get_audio_bytes, get_document_text, get_image_base64, get_video_frames_base64
-from bot.memes import download_meme, fetch_meme_url
-from bot.tts import text_to_speech
+from bot.config import Config
+from bot.db.repo import (
+    get_chat_context,
+    get_message_by_id,
+    get_or_create_user,
+    save_message,
+)
+from bot.formatting import keep_typing, send_formatted_reply
+from bot.memes import MemeClient
+from bot.services.conversation import (
+    build_reply_keyboard,
+    process_incoming_message,
+    send_voice_reply,
+)
 
 router = Router()
 logger = logging.getLogger(__name__)
 
 
-def _detect_media(message: Message) -> tuple[str | None, str | None, str | None]:
-    if message.photo:
-        return "photo", message.photo[-1].file_id, None
-    if message.video:
-        return "video", message.video.file_id, message.video.file_name
-    if message.voice:
-        return "voice", message.voice.file_id, None
-    if message.audio:
-        return "audio", message.audio.file_id, message.audio.file_name
-    if message.video_note:
-        return "video", message.video_note.file_id, None
-    if message.document:
-        return "document", message.document.file_id, message.document.file_name
-    return None, None, None
+@router.callback_query(F.data.startswith("tts:"))
+async def cb_tts(callback: CallbackQuery, session: AsyncSession, bot: Bot) -> None:
+    try:
+        msg_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("Неверный ID сообщения", show_alert=True)
+        return
+
+    record = await get_message_by_id(session, msg_id, callback.from_user.id)
+    if not record or not record.bot_reply:
+        await callback.answer("Сообщение не найдено", show_alert=True)
+        return
+
+    await callback.answer("🎙 Озвучиваю ответ...")
+    ok = await send_voice_reply(callback.message, bot, record.bot_reply)
+    if not ok:
+        await callback.message.answer("⚠️ Не удалось синтезировать голосовое сообщение.")
+
+
+@router.callback_query(F.data.startswith("regen:"))
+async def cb_regenerate(
+    callback: CallbackQuery,
+    session: AsyncSession,
+    ai: AIClient,
+    bot: Bot,
+    config: Config,
+) -> None:
+    try:
+        msg_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("Неверный ID сообщения", show_alert=True)
+        return
+
+    record = await get_message_by_id(session, msg_id, callback.from_user.id)
+    if not record or not record.text:
+        await callback.answer("Исходный запрос не найден", show_alert=True)
+        return
+
+    await callback.answer("🔄 Перегенерирую ответ...")
+
+    user = await get_or_create_user(
+        session=session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+        default_voice_mode=config.default_voice_mode,
+    )
+
+    async with keep_typing(bot, callback.message.chat.id, action=ChatAction.TYPING):
+        chat_history = await get_chat_context(
+            session,
+            callback.from_user.id,
+            limit=config.max_context_messages,
+            max_chars=config.max_context_chars,
+            cleared_after=user.context_cleared_at,
+        )
+        # Drop the last assistant turn if it matches the message being regenerated
+        if len(chat_history) >= 2 and chat_history[-1]["content"] == record.bot_reply:
+            chat_history = chat_history[:-2]
+
+        ai_reply = await ai.generate_reply(
+            user_message=record.text,
+            chat_history=chat_history,
+            persona=user.persona,
+            is_business=False,
+            memes_enabled=user.memes_enabled,
+        )
+
+    saved = await save_message(
+        session=session,
+        telegram_id=callback.from_user.id,
+        text=record.text,
+        bot_reply=ai_reply.text,
+        role="conversation",
+        is_business=False,
+        is_error=ai_reply.is_error,
+    )
+    await send_formatted_reply(
+        callback.message,
+        ai_reply.text,
+        reply_markup=build_reply_keyboard(saved.id, is_error=ai_reply.is_error),
+        use_html=True,
+    )
 
 
 @router.message()
 async def handle_message(
-    message: Message, session: AsyncSession, ai: AIClient, bot: Bot
-):
-    text = message.text or message.caption or ""
-    image_base64 = None
-    extra_context = ""
-    media_type, file_id, file_name = _detect_media(message)
-
-    image_base64 = await get_image_base64(message, bot)
-
-    if message.voice or message.audio:
-        audio_data, filename = await get_audio_bytes(message, bot)
-        if audio_data:
-            transcription = await ai.transcribe_audio(audio_data, filename)
-            if transcription:
-                extra_context += f"[Голосовое сообщение]: {transcription}\n"
-
-    if message.video or (
-        message.document and message.document.mime_type and message.document.mime_type.startswith("video/")
-    ):
-        frames = await get_video_frames_base64(message, bot)
-        if frames:
-            image_base64 = frames[0]
-            extra_context += f"[Видео: извлечено {len(frames)} кадров для анализа]\n"
-
-    if message.video_note:
-        audio_data, filename = await get_audio_bytes(message, bot)
-        if audio_data:
-            transcription = await ai.transcribe_audio(audio_data, filename)
-            if transcription:
-                extra_context += f"[Речь из видеосообщения]: {transcription}\n"
-        frames = await get_video_frames_base64(message, bot)
-        if frames:
-            image_base64 = frames[0]
-
-    if message.document and not image_base64:
-        doc_text = await get_document_text(message, bot)
-        if doc_text:
-            extra_context += f"[Содержимое документа]:\n{doc_text}\n"
-
-    full_message = ""
-    if extra_context:
-        full_message += extra_context.strip() + "\n\n"
-    if text:
-        full_message += text
-    full_message = full_message.strip()
-
-    if not full_message and not image_base64:
+    message: Message,
+    session: AsyncSession,
+    ai: AIClient,
+    bot: Bot,
+    memes: MemeClient,
+    config: Config,
+) -> None:
+    if not message.from_user or message.from_user.is_bot:
         return
 
-    await get_or_create_user(
+    await process_incoming_message(
+        message=message,
         session=session,
-        telegram_id=message.from_user.id,
-        username=message.from_user.username,
-        full_name=message.from_user.full_name,
+        ai=ai,
+        bot=bot,
+        memes=memes,
+        config=config,
+        is_business=False,
+        peer_id=message.from_user.id,
+        peer_username=message.from_user.username,
+        peer_full_name=message.from_user.full_name,
     )
-
-    chat_history = await get_chat_context(session, message.from_user.id, limit=30)
-
-    reply_text, meme_query = await ai.generate_reply(
-        user_message=full_message,
-        chat_history=chat_history,
-        image_base64=image_base64,
-    )
-
-    await save_message(
-        session=session,
-        telegram_id=message.from_user.id,
-        text=full_message or "(медиа)",
-        bot_reply=reply_text,
-        media_type=media_type,
-        file_id=file_id,
-        file_name=file_name,
-    )
-
-    # Set reaction
-    try:
-        reaction_emoji = await ai.pick_reaction(full_message or "медиа")
-        if reaction_emoji:
-            await message.react([ReactionTypeEmoji(emoji=reaction_emoji)])
-    except Exception as e:
-        logger.warning("Failed to set reaction: %s", e)
-
-    await message.answer(reply_text)
-
-    # Send meme if AI suggested one
-    if meme_query:
-        try:
-            meme_url = await fetch_meme_url(meme_query)
-            if meme_url:
-                meme_bytes = await download_meme(meme_url)
-                if meme_bytes:
-                    meme_file = BufferedInputFile(meme_bytes, filename="meme.jpg")
-                    await message.answer_photo(meme_file)
-        except Exception as e:
-            logger.warning("Failed to send meme: %s", e)
-
-    # Send voice version
-    voice_bytes = await text_to_speech(reply_text)
-    if voice_bytes:
-        voice_file = BufferedInputFile(voice_bytes, filename="reply.ogg")
-        await message.answer_voice(voice_file)

@@ -1,171 +1,537 @@
+import asyncio
 import logging
-import tempfile
-from pathlib import Path
+import re
+from dataclasses import dataclass
 
-from groq import AsyncGroq
+import aiohttp
+from groq import APIConnectionError, APITimeoutError, AsyncGroq, RateLimitError
+from openai import AsyncOpenAI
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = (
-    "Ты — умный личный ассистент, который ведёт переписку от имени владельца аккаунта. "
-    "Ты анализируешь диалог в реальном времени и помогаешь в общении.\n\n"
-    "Правила:\n"
-    "- Отвечай естественно, как живой человек, а не робот\n"
-    "- Подстраивайся под тон собеседника: если шутят — шути в ответ, если серьёзно — будь серьёзен\n"
-    "- Используй контекст переписки для релевантных ответов\n"
-    "- Если уместно — добавь юмор, лёгкую иронию или эмодзи\n"
-    "- Если не знаешь ответа — скажи, что владелец свяжется лично\n"
-    "- Отвечай на том же языке, на котором написано сообщение\n"
-    "- Не используй markdown-разметку\n"
-    "- Будь краток, не пиши простыни текста\n\n"
-    "ВАЖНО: Если в конце ответа уместен мем — добавь на последней строке тег [MEME:тема], "
-    "где тема — короткое описание мема на английском. Например: [MEME:waiting], [MEME:success], "
-    "[MEME:confused]. Добавляй мем только когда это реально уместно и смешно, не на каждое сообщение."
+# Detects stray non-Russian/Latin script tokens (CJK, kana, Hangul, Thai, Arabic, Hebrew, Devanagari)
+_FOREIGN_RE = re.compile(
+    r"[\u0600-\u06ff\u0590-\u05ff\u0900-\u097f\u0e00-\u0e7f"
+    r"\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
+)
+
+# Control/markup artifacts leaked occasionally by open-weight models
+_ARTIFACT_RE = re.compile(r"\]\]>|<\|[^|>]*\|>|</?s>|<\|?endoftext\|?>")
+
+
+def has_foreign_script(text: str) -> bool:
+    return bool(_FOREIGN_RE.search(text))
+
+
+def clean_reply_artifacts(text: str) -> str:
+    return _ARTIFACT_RE.sub("", text).strip()
+
+
+# Supported Telegram standard reactions
+ALLOWED_REACTIONS: frozenset[str] = frozenset(
+    {
+        "👍", "👎", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬", "😢",
+        "🎉", "🤩", "🤮", "💩", "🙏", "👌", "🕊", "🤡", "🥱", "🥴", "😍", "🐳",
+        "❤‍🔥", "🌚", "🌭", "💯", "🤣", "⚡", "🍌", "🏆", "💔", "🤨", "😐", "🍓",
+        "🍾", "💋", "🖕", "😈", "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈",
+        "😇", "😨", "🤝", "✍", "🤗", "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿",
+        "🆒", "💘", "🙉", "🦄", "😘", "💊", "🙊", "😎", "👾", "🤷‍♂", "🤷",
+        "🤷‍♀", "😡",
+    }
+)
+
+PERSONA_PROMPTS: dict[str, str] = {
+    "assistant": (
+        "Ты — умный, живой и полезный AI-ассистент в Telegram. "
+        "Отвечай чётко, по делу, без канцелярита и шаблонов «как языковая модель».\n"
+        "- Ты умеешь анализировать текст, фото, кадры из видео, голосовые сообщения, кружки и документы (PDF, DOCX, TXT).\n"
+        "- Пользователь может управлять настройками через команды /settings, /mode, /voice, /clear, /help.\n"
+        "- Для кода используй fenced-блоки Markdown (```python ... ```), для структуры — аккуратные списки и **жирный** текст.\n"
+        "- Отвечай на том же языке, на котором написал пользователь."
+    ),
+    "business": (
+        "Ты ведёшь личную переписку в мессенджере от имени владельца аккаунта — как живой человек, "
+        "а не робот-автоответчик. Никогда не используй шаблонные фразы «как языковая модель».\n"
+        "Правила:\n"
+        "- Подстраивайся под тон собеседника: если пишут спокойно или по делу — отвечай дружелюбно, кратко и по существу; "
+        "если шутят — поддерживай юмор; если хамят или провоцируют — отвечай сухо, жёстко и с чувством собственного достоинства, "
+        "без извинений и подхалимства.\n"
+        "- Используй контекст переписки и не повторяй уже обсуждённое.\n"
+        "- Если вопрос требует личного решения владельца (точные договорённости, оплаты, встречи) — "
+        "скажи, что передашь информацию владельцу и он свяжется лично.\n"
+        "- Пиши кратко, живым языком, без markdown-разметки.\n"
+        "- Отвечай на том же языке, на котором написано сообщение."
+    ),
+    "friendly": (
+        "Ты — остроумный, живой собеседник и помощник в Telegram. "
+        "Общайся легко, естественно, с юмором и иронией, но на серьёзные вопросы давай толковый и точный ответ.\n"
+        "- Понимаешь фото, видео, голосовые и документы.\n"
+        "- Для кода и списков используй аккуратный Markdown.\n"
+        "- Отвечай на языке собеседника."
+    ),
+    "coder": (
+        "Ты — сильный Senior Software Engineer и архитектор. "
+        "Давай лаконичные, рабочие, production-ready решения без воды.\n"
+        "- Всегда оформляй код в блоки ```язык ... ```.\n"
+        "- Указывай крайние случаи, сложность и потенциальные баги, если это важно.\n"
+        "- Отвечай на языке пользователя."
+    ),
+}
+
+MEME_INSTRUCTION = (
+    "\n\nЕсли в конце ответа реально уместен и смешон мем — добавь на отдельной последней строке "
+    "тег [MEME:тема] на английском (например: [MEME:fine], [MEME:success], [MEME:thinking]). "
+    "Добавляй мем редко, только когда это действительно к месту, не на каждое сообщение."
 )
 
 REACTION_PROMPT = (
-    "Выбери ОДНУ самую подходящую реакцию-эмодзи на это сообщение. "
-    "Доступные реакции: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🤮 💩 🙏 👌 🕊 🤡 🥱 🥴 😍 🐳 ❤‍🔥 🌚 🌭 💯 🤣 ⚡ 🍌 🏆 💔 🤨 😐 🍓 🍾 💋 🖕 😈 😴 😭 🤓 👻 👨‍💻 👀 🎃 🙈 😇 😨 🤝 ✍ 🤗 🫡 🎅 🎄 ☃ 💅 🤪 🗿 🆒 💘 🙉 🦄 😘 💊 🙊 😎 👾 🤷‍♂ 🤷 🤷‍♀ 😡\n\n"
-    "Ответь ТОЛЬКО одним эмодзи, без текста."
+    "Выбери ОДНУ самую подходящую реакцию-эмодзи из списка: "
+    + " ".join(sorted(ALLOWED_REACTIONS))
+    + "\nОтветь ТОЛЬКО одним эмодзи, без текста и пояснений."
 )
 
-# Fallback chain: if one model hits rate limit, try the next
-TEXT_MODELS = [
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
-    "gemma2-9b-it",
+# Verified live Groq models (fallback chain when primary LLM_* models fail)
+GROQ_TEXT_MODELS: list[str] = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
 ]
+GROQ_REACTION_MODELS: list[str] = [
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
+WHISPER_MODELS: list[str] = ["whisper-large-v3-turbo", "whisper-large-v3"]
+GEMINI_FALLBACK_MODEL = "gemini-2.5-flash"
 
-VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
-REACTION_MODEL = "llama-3.1-8b-instant"
-WHISPER_MODEL = "whisper-large-v3"
+_MEME_TAG_RE = re.compile(r"\[MEME:([^\]]+)\]", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class AIReply:
+    text: str
+    meme_query: str | None = None
+    model_used: str = ""
+    is_error: bool = False
 
 
 class AIClient:
-    def __init__(self, api_key: str):
-        self.client = AsyncGroq(api_key=api_key)
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        llm_base_url: str | None = None,
+        llm_api_key: str | None = None,
+        llm_model: str | None = None,
+        llm_vision_model: str | None = None,
+        gemini_api_key: str | None = None,
+        timeout: float = 35.0,
+    ) -> None:
+        self.client = AsyncGroq(api_key=api_key, timeout=timeout, max_retries=1)
+        self.primary: AsyncOpenAI | None = None
+        self.primary_models: list[str] = []
+        self.vision_models: list[str] = []
+
+        if llm_base_url and (llm_api_key or api_key):
+            self.primary = AsyncOpenAI(
+                base_url=llm_base_url,
+                api_key=llm_api_key or api_key,
+                timeout=timeout,
+                max_retries=1,
+            )
+            if llm_model:
+                self.primary_models = [m.strip() for m in llm_model.split(",") if m.strip()]
+            if llm_vision_model:
+                self.vision_models = [m.strip() for m in llm_vision_model.split(",") if m.strip()]
+
+        self.gemini_api_key = gemini_api_key
+        self._http: aiohttp.ClientSession | None = None
+
+    async def _get_http(self) -> aiohttp.ClientSession:
+        if self._http is None or self._http.closed:
+            self._http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        return self._http
+
+    async def close(self) -> None:
+        for cli in (self.client, self.primary):
+            if cli is not None:
+                try:
+                    await cli.close()
+                except Exception:
+                    pass
+        if self._http and not self._http.closed:
+            await self._http.close()
+            self._http = None
+
+    @staticmethod
+    def build_system_prompt(
+        *,
+        persona: str = "assistant",
+        is_business: bool = False,
+        memes_enabled: bool = True,
+    ) -> str:
+        effective_persona = "business" if is_business else persona
+        prompt = PERSONA_PROMPTS.get(effective_persona, PERSONA_PROMPTS["assistant"])
+        if memes_enabled and effective_persona in ("business", "friendly"):
+            prompt += MEME_INSTRUCTION
+        return prompt
+
+    @staticmethod
+    def extract_meme(text: str) -> tuple[str, str | None]:
+        """Extract [MEME:topic] tag safely from anywhere in the reply without dropping trailing text."""
+        if not text:
+            return "", None
+        match = _MEME_TAG_RE.search(text)
+        if not match:
+            return text.strip(), None
+        meme_query = match.group(1).strip()
+        clean_text = _MEME_TAG_RE.sub("", text).strip()
+        return clean_text, (meme_query or None)
+
+    @staticmethod
+    def parse_reaction_emoji(raw: str | None) -> str | None:
+        """Extract a single Telegram-allowed reaction emoji from raw LLM output."""
+        if not raw:
+            return None
+        cleaned = raw.strip()
+        if cleaned in ALLOWED_REACTIONS:
+            return cleaned
+        for emoji in sorted(ALLOWED_REACTIONS, key=len, reverse=True):
+            if emoji in cleaned:
+                return emoji
+        return None
 
     async def generate_reply(
         self,
         user_message: str,
-        chat_history: list[dict] | None = None,
-        image_base64: str | None = None,
-    ) -> tuple[str, str | None]:
-        """Returns (reply_text, meme_query_or_none)."""
+        *,
+        chat_history: list[dict[str, str]] | None = None,
+        images_base64: list[str] | None = None,
+        persona: str = "assistant",
+        is_business: bool = False,
+        memes_enabled: bool = True,
+    ) -> AIReply:
+        system_prompt = self.build_system_prompt(
+            persona=persona,
+            is_business=is_business,
+            memes_enabled=memes_enabled,
+        )
+        max_tokens = 1200 if is_business else 2400
+
         try:
-            if image_base64:
-                raw = await self._vision_reply(user_message, image_base64)
+            if images_base64:
+                raw_text, model_used = await self._vision_reply(
+                    user_message=user_message,
+                    images_base64=images_base64,
+                    system_prompt=system_prompt,
+                    chat_history=chat_history,
+                    max_tokens=max_tokens,
+                )
             else:
-                raw = await self._text_reply(user_message, chat_history)
-            return self._extract_meme(raw)
+                raw_text, model_used = await self._text_reply(
+                    user_message=user_message,
+                    system_prompt=system_prompt,
+                    chat_history=chat_history,
+                    max_tokens=max_tokens,
+                )
+
+            cleaned_raw = clean_reply_artifacts(raw_text)
+            clean_text, meme_query = self.extract_meme(cleaned_raw)
+            if not clean_text:
+                clean_text = "Готово!"
+            if not memes_enabled:
+                meme_query = None
+            return AIReply(text=clean_text, meme_query=meme_query, model_used=model_used, is_error=False)
         except Exception as e:
             logger.error("All AI models failed: %s", e, exc_info=True)
-            return (
-                "Спасибо за ваше сообщение! "
-                "В данный момент я не могу ответить, "
-                "но обязательно свяжусь с вами в ближайшее время.",
-                None,
+            fallback = (
+                "Спасибо за сообщение! Сейчас временно не могу ответить — "
+                "владелец обязательно свяжется с вами в ближайшее время."
+                if is_business
+                else "Не удалось получить ответ от модели (временный сбой API). "
+                "Нажмите «🔄 Повторить» или попробуйте через пару секунд."
             )
-
-    @staticmethod
-    def _extract_meme(text: str) -> tuple[str, str | None]:
-        """Extract [MEME:topic] tag from AI response."""
-        import re
-        match = re.search(r'\[MEME:([^\]]+)\]', text)
-        if match:
-            meme_query = match.group(1).strip()
-            clean_text = text[:match.start()].strip()
-            return clean_text, meme_query
-        return text, None
+            return AIReply(text=fallback, meme_query=None, model_used="fallback", is_error=True)
 
     async def transcribe_audio(self, audio_bytes: bytes, filename: str = "audio.ogg") -> str:
-        try:
-            with tempfile.NamedTemporaryFile(suffix=Path(filename).suffix, delete=True) as tmp:
-                tmp.write(audio_bytes)
-                tmp.flush()
-                with open(tmp.name, "rb") as audio_file:
-                    transcription = await self.client.audio.transcriptions.create(
-                        file=(filename, audio_file.read()),
-                        model=WHISPER_MODEL,
-                        language="ru",
-                    )
-            logger.info("Audio transcribed: %s", transcription.text[:100])
-            return transcription.text
-        except Exception as e:
-            logger.error("Whisper transcription error: %s", e, exc_info=True)
+        """Transcribe audio directly from memory bytes (no temp files, auto language detection)."""
+        if not audio_bytes:
             return ""
+        for model in WHISPER_MODELS:
+            try:
+                transcription = await self.client.audio.transcriptions.create(
+                    file=(filename, audio_bytes),
+                    model=model,
+                )
+                text = (transcription.text or "").strip()
+                if text:
+                    logger.info("Audio transcribed (%s): %s", model, text[:100])
+                return text
+            except Exception as e:
+                logger.warning("Whisper model %s failed: %s", model, e)
+                continue
+        logger.error("All Whisper models failed for %s", filename)
+        return ""
 
     async def pick_reaction(self, user_message: str) -> str | None:
-        try:
-            response = await self.client.chat.completions.create(
-                model=REACTION_MODEL,
-                messages=[
-                    {"role": "system", "content": REACTION_PROMPT},
-                    {"role": "user", "content": user_message},
-                ],
-                max_tokens=10,
-                temperature=0.5,
-            )
-            emoji = response.choices[0].message.content.strip()
-            if emoji:
-                logger.info("Picked reaction: %s", emoji)
-                return emoji
+        if not user_message:
             return None
-        except Exception as e:
-            logger.error("Reaction pick error: %s", e, exc_info=True)
-            return None
+        messages = [
+            {"role": "system", "content": REACTION_PROMPT},
+            {"role": "user", "content": user_message[:500]},
+        ]
+        # Prefer fast Groq models (verified live), then fallback to primary if configured
+        for model in GROQ_REACTION_MODELS:
+            try:
+                response = await self.client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_tokens=16,
+                    temperature=0.4,
+                )
+                emoji = self.parse_reaction_emoji(response.choices[0].message.content)
+                if emoji:
+                    return emoji
+            except Exception as e:
+                logger.debug("Reaction model %s failed: %s", model, e)
+
+        if self.primary and self.primary_models:
+            try:
+                extra = self._primary_extra_kwargs()
+                response = await self.primary.chat.completions.create(
+                    model=self.primary_models[0],
+                    messages=messages,
+                    max_tokens=128,
+                    temperature=0.4,
+                    **extra,
+                )
+                choices = getattr(response, "choices", None)
+                if choices:
+                    return self.parse_reaction_emoji(choices[0].message.content)
+            except Exception as e:
+                logger.debug("Primary reaction pick skipped: %s", e)
+        return None
+
+    def _primary_extra_kwargs(self) -> dict:
+        if self.primary and "openrouter.ai" in str(self.primary.base_url):
+            return {"extra_body": {"reasoning": {"effort": "low"}}}
+        return {}
 
     async def _text_reply(
-        self, user_message: str, chat_history: list[dict] | None = None
-    ) -> str:
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self,
+        *,
+        user_message: str,
+        system_prompt: str,
+        chat_history: list[dict[str, str]] | None,
+        max_tokens: int,
+    ) -> tuple[str, str]:
+        messages: list[dict] = [{"role": "system", "content": system_prompt}]
         if chat_history:
             messages.extend(chat_history)
         messages.append({"role": "user", "content": user_message})
 
-        last_error = None
-        for model in TEXT_MODELS:
+        last_error: Exception | None = None
+        fallback_glitched: tuple[str, str] | None = None
+
+        # 1. Try primary OpenAI-compatible provider (e.g. OpenRouter / custom LLM_BASE_URL)
+        if self.primary and self.primary_models:
+            extra = self._primary_extra_kwargs()
+            # Reasoning models on OpenRouter need extra token headroom for thinking + answer
+            primary_max_tokens = max(max_tokens, 3000) if extra else max_tokens
+            for model in self.primary_models:
+                try:
+                    logger.info("Trying primary model: %s", model)
+                    response = await self.primary.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_tokens=primary_max_tokens,
+                        temperature=0.75,
+                        **extra,
+                    )
+                    choices = getattr(response, "choices", None)
+                    content = (choices[0].message.content or "").strip() if choices else ""
+                    if not content:
+                        logger.warning("Primary model %s returned empty content", model)
+                        continue
+                    if not has_foreign_script(content):
+                        return content, model
+                    logger.warning("Primary model %s leaked foreign glyphs, trying next", model)
+                    fallback_glitched = fallback_glitched or (content, model)
+                except Exception as e:
+                    last_error = e
+                    logger.warning("Primary model %s failed: %s", model, e)
+
+        # 2. Fallback to Groq native text chain
+        for model in GROQ_TEXT_MODELS:
+            for attempt in range(2):
+                try:
+                    logger.info("Trying Groq model: %s", model)
+                    response = await self.client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        temperature=0.7,
+                    )
+                    content = (response.choices[0].message.content or "").strip()
+                    if not content:
+                        raise RuntimeError(f"Empty response from {model}")
+                    if not has_foreign_script(content):
+                        return content, model
+                    fallback_glitched = fallback_glitched or (content, model)
+                    break
+                except (RateLimitError, APITimeoutError, APIConnectionError) as e:
+                    last_error = e
+                    logger.warning("Transient Groq error on %s (attempt %d): %s", model, attempt + 1, e)
+                    if attempt == 0:
+                        await asyncio.sleep(0.8)
+                        continue
+                    break
+                except Exception as e:
+                    last_error = e
+                    logger.warning("Groq model %s failed: %s", model, e)
+                    break
+
+        if fallback_glitched:
+            return fallback_glitched
+
+        # 3. Optional Gemini REST fallback
+        if self.gemini_api_key:
             try:
-                logger.info("Trying model: %s", model)
+                gemini_text = await self._gemini_fallback(
+                    system_prompt=system_prompt,
+                    chat_history=chat_history,
+                    user_message=user_message,
+                    images_base64=None,
+                    max_tokens=max_tokens,
+                )
+                return gemini_text, GEMINI_FALLBACK_MODEL
+            except Exception as e:
+                last_error = e
+                logger.warning("Gemini fallback failed: %s", e)
+
+        raise last_error or RuntimeError("No AI model succeeded")
+
+    async def _vision_reply(
+        self,
+        *,
+        user_message: str,
+        images_base64: list[str],
+        system_prompt: str,
+        chat_history: list[dict[str, str]] | None,
+        max_tokens: int,
+    ) -> tuple[str, str]:
+        prompt = (
+            user_message
+            if user_message
+            else "Опиши, что изображено на этом медиа, и ответь по контексту диалога."
+        )
+        content_parts: list[dict] = [{"type": "text", "text": prompt}]
+        for img_b64 in images_base64[:3]:
+            content_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"},
+                }
+            )
+
+        messages: list[dict] = [{"role": "system", "content": system_prompt}]
+        if chat_history:
+            messages.extend(chat_history[-10:])
+        messages.append({"role": "user", "content": content_parts})
+
+        last_error: Exception | None = None
+
+        # 1. Primary provider vision models (e.g. nvidia/nemotron-3.5-super-vl:free on OpenRouter)
+        if self.primary and self.vision_models:
+            extra = self._primary_extra_kwargs()
+            vision_max_tokens = max(max_tokens, 2500) if extra else max_tokens
+            for model in self.vision_models:
+                try:
+                    logger.info("Trying primary vision model: %s (%d images)", model, len(images_base64[:3]))
+                    response = await self.primary.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_tokens=vision_max_tokens,
+                        temperature=0.7,
+                        **extra,
+                    )
+                    choices = getattr(response, "choices", None)
+                    content = (choices[0].message.content or "").strip() if choices else ""
+                    if content:
+                        return content, model
+                except Exception as e:
+                    last_error = e
+                    logger.warning("Primary vision model %s failed: %s", model, e)
+
+        # 2. Groq vision fallback (for accounts that have a vision model enabled)
+        for model in ("meta-llama/llama-4-scout-17b-16e-instruct",):
+            try:
                 response = await self.client.chat.completions.create(
                     model=model,
                     messages=messages,
-                    max_tokens=500,
-                    temperature=0.8,
+                    max_tokens=max_tokens,
+                    temperature=0.7,
                 )
-                logger.info("Success with model: %s", model)
-                return response.choices[0].message.content
+                content = (response.choices[0].message.content or "").strip()
+                if content:
+                    return content, model
             except Exception as e:
                 last_error = e
-                logger.warning("Model %s failed: %s", model, e)
-                continue
+                logger.warning("Groq vision model %s failed: %s", model, e)
 
-        raise last_error
+        # 3. Optional Gemini vision fallback
+        if self.gemini_api_key:
+            gemini_text = await self._gemini_fallback(
+                system_prompt=system_prompt,
+                chat_history=chat_history,
+                user_message=prompt,
+                images_base64=images_base64[:3],
+                max_tokens=max_tokens,
+            )
+            return gemini_text, GEMINI_FALLBACK_MODEL
 
-    async def _vision_reply(self, user_message: str, image_base64: str) -> str:
-        prompt = user_message if user_message else "Что изображено на этой картинке? Опиши подробно."
+        raise last_error or RuntimeError("No vision model succeeded")
 
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/jpeg;base64,{image_base64}",
-                        },
-                    },
-                ],
-            }
-        ]
-
-        logger.info("Sending vision request, image size: %d bytes", len(image_base64))
-
-        response = await self.client.chat.completions.create(
-            model=VISION_MODEL,
-            messages=messages,
-            max_tokens=500,
-            temperature=0.8,
+    async def _gemini_fallback(
+        self,
+        *,
+        system_prompt: str,
+        chat_history: list[dict[str, str]] | None,
+        user_message: str,
+        images_base64: list[str] | None,
+        max_tokens: int,
+    ) -> str:
+        """Async Gemini REST fallback (requires only aiohttp, zero extra SDK dependencies)."""
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_FALLBACK_MODEL}:generateContent?key={self.gemini_api_key}"
         )
-        return response.choices[0].message.content
+        contents: list[dict] = []
+        if chat_history:
+            for turn in chat_history[-12:]:
+                role = "model" if turn["role"] == "assistant" else "user"
+                contents.append({"role": role, "parts": [{"text": turn["content"]}]})
+
+        user_parts: list[dict] = [{"text": user_message}]
+        for img_b64 in (images_base64 or []):
+            user_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
+        contents.append({"role": "user", "parts": user_parts})
+
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.7},
+        }
+        http = await self._get_http()
+        async with http.post(url, json=payload) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"Gemini HTTP {resp.status}: {body[:200]}")
+            data = await resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError("Gemini returned no candidates")
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if not text:
+                raise RuntimeError("Gemini returned empty text")
+            return text
