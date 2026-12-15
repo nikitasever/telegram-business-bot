@@ -22,8 +22,17 @@ from bot.db.repo import (
     upsert_business_connection,
 )
 from bot.formatting import markdown_to_telegram_html, split_telegram_text
-from bot.handlers.business import handle_business_message
+from bot.handlers.business import handle_business_message, process_business_batch
 from bot.handlers.search import AdminOnlyFilter
+from bot.media import ExtractedContent, _extract_reply_and_forward_prefix, merge_extracted_contents
+from bot.services.business_intel import (
+    build_business_system_prompt,
+    detect_alert_reason,
+    extract_business_control_tags,
+    format_owner_time_context,
+    is_obvious_spam,
+)
+from bot.services.debouncer import MessageDebouncer
 from bot.tts import detect_tts_lang, prepare_text_for_tts, should_auto_voice
 
 
@@ -242,6 +251,9 @@ async def test_business_owner_manual_reply_triggers_autopause_and_records_under_
     memes = MagicMock()
 
     # Owner manually sends a reply in client's chat (chat.id = 9001, from_user.id = 500)
+    engine, factory = create_db_engine("sqlite+aiosqlite:///:memory:")
+    await init_db(engine)
+    debouncer = MessageDebouncer(debounce_seconds=0.0)
     owner_msg = SimpleNamespace(
         business_connection_id="biz-1",
         from_user=SimpleNamespace(id=500, is_bot=False, username="owner", full_name="Owner"),
@@ -250,7 +262,7 @@ async def test_business_owner_manual_reply_triggers_autopause_and_records_under_
         caption=None,
         answer=AsyncMock(),
     )
-    await handle_business_message(owner_msg, db_session, ai, bot, memes, config)
+    await handle_business_message(owner_msg, db_session, factory, ai, bot, memes, config, debouncer)
 
     # Bot must NOT reply to owner, MUST pause chat 9001, and MUST store owner's reply under peer 9001
     owner_msg.answer.assert_not_called()
@@ -268,8 +280,10 @@ async def test_business_owner_manual_reply_triggers_autopause_and_records_under_
         caption=None,
         answer=AsyncMock(),
     )
-    await handle_business_message(client_msg, db_session, ai, bot, memes, config)
+    await handle_business_message(client_msg, db_session, factory, ai, bot, memes, config, debouncer)
     ai.generate_reply.assert_not_called()
+    await debouncer.shutdown()
+    await engine.dispose()
 
     # Resuming chat clears the pause
     assert await resume_business_chat(db_session, 9001) is True
@@ -369,5 +383,262 @@ async def test_dispatcher_full_routing_stats_users_history():
     assert "нет истории" in sent_texts[5]
 
     await engine.dispose()
+
+
+# ---- Business Pro feature tests ----
+
+@pytest.mark.asyncio
+async def test_debouncer_merges_message_burst():
+    import asyncio
+
+    debouncer = MessageDebouncer(debounce_seconds=0.08, max_wait_seconds=0.5)
+    flushed: list[list] = []
+
+    async def on_flush(batch):
+        flushed.append(batch)
+
+    m1 = SimpleNamespace(text="Привет", media_group_id=None)
+    m2 = SimpleNamespace(text="Слушай", media_group_id=None)
+    m3 = SimpleNamespace(text="Есть вопрос по проекту", media_group_id=None)
+
+    await debouncer.enqueue("conn:10", m1, on_flush)
+    await asyncio.sleep(0.02)
+    await debouncer.enqueue("conn:10", m2, on_flush)
+    await asyncio.sleep(0.02)
+    await debouncer.enqueue("conn:10", m3, on_flush)
+
+    await asyncio.sleep(0.15)
+    assert len(flushed) == 1
+    assert [m.text for m in flushed[0]] == ["Привет", "Слушай", "Есть вопрос по проекту"]
+    await debouncer.shutdown()
+
+
+def test_reply_forward_and_merge_extracted_contents():
+    msg = SimpleNamespace(
+        reply_to_message=SimpleNamespace(
+            text="Когда созвонимся?",
+            caption=None,
+            from_user=SimpleNamespace(full_name="Никита", username="nik"),
+        ),
+        forward_origin=SimpleNamespace(sender_user=SimpleNamespace(full_name="Иван")),
+    )
+    prefix = _extract_reply_and_forward_prefix(msg)
+    assert any("Когда созвонимся?" in p and "Никита" in p for p in prefix)
+    assert any("Переслано от: Иван" in p for p in prefix)
+
+    merged = merge_extracted_contents(
+        [
+            ExtractedContent(full_text="Фото 1", images_base64=["IMG1"], media_type="photo", file_id="f1"),
+            ExtractedContent(full_text="Фото 2", images_base64=["IMG2", "IMG3", "IMG4"], media_type="photo", file_id="f2"),
+        ]
+    )
+    assert merged.full_text == "Фото 1\nФото 2"
+    assert merged.images_base64 == ["IMG1", "IMG2", "IMG3"]  # capped at 3
+
+
+def test_spam_urgency_control_tags_and_business_prompt():
+    assert is_obvious_spam("Пассивный доход в крипте от 500$ в день!", is_new_contact=True) is True
+    assert is_obvious_spam("Пассивный доход в крипте", is_new_contact=False) is False
+    assert is_obvious_spam("Привет, сколько стоит бот?", is_new_contact=True) is False
+
+    parsed = extract_business_control_tags("Привет! Да, сделаю завтра.\n[URGENT:вопрос по оплате] [LEAD]")
+    assert parsed.clean_text == "Привет! Да, сделаю завтра."
+    assert parsed.urgent_reason == "вопрос по оплате"
+    assert parsed.is_lead is True
+    assert parsed.is_spam is False
+
+    reason = detect_alert_reason("Оплата прошла?", parsed, is_new_contact=False)
+    assert reason and "вопрос по оплате" in reason
+
+    time_str = format_owner_time_context("Europe/Moscow")
+    assert ":" in time_str
+
+    from bot.db.models import ContactProfile, KnowledgeItem
+
+    prompt = build_business_system_prompt(
+        contact_profile=ContactProfile(
+            chat_id=1,
+            full_name="Алексей",
+            contact_role="client",
+            owner_note="VIP-заказчик по сайту",
+            memory_summary="- Делает интернет-магазин",
+        ),
+        knowledge_items=[KnowledgeItem(id=1, content="Ставка 4000 руб/час")],
+        afk_status="На встрече до 18:00",
+    )
+    assert "На встрече до 18:00" in prompt
+    assert "Ставка 4000 руб/час" in prompt
+    assert "VIP-заказчик по сайту" in prompt
+    assert "Делает интернет-магазин" in prompt
+    assert "КЛИЕНТ" in prompt
+
+
+@pytest.mark.asyncio
+async def test_business_batch_vip_draft_and_alert_flows():
+    from bot.db.repo import (
+        get_or_create_contact_profile,
+        update_contact_profile,
+        update_owner_settings,
+    )
+
+    engine, factory = create_db_engine("sqlite+aiosqlite:///:memory:")
+    await init_db(engine)
+
+    cfg = Config(
+        bot_token="123456:ABCDEF",
+        database_url="sqlite+aiosqlite:///:memory:",
+        groq_api_key="key",
+        admin_ids=frozenset({500}),
+    )
+
+    ai = MagicMock(spec=AIClient)
+    ai.generate_reply = AsyncMock(
+        return_value=AIReply(
+            text="Привет! Передам владельцу.\n[URGENT:хочет обсудить заказ]",
+            model_used="test",
+        )
+    )
+    memes = MagicMock()
+    bot = MagicMock()
+    bot.send_chat_action = AsyncMock()
+    bot.send_message = AsyncMock()
+
+    def make_biz_msg(peer_id: int, name: str, text: str):
+        return SimpleNamespace(
+            business_connection_id="biz-1",
+            from_user=SimpleNamespace(id=peer_id, is_bot=False, username="u", full_name=name),
+            chat=SimpleNamespace(id=peer_id, username="u", full_name=name),
+            text=text,
+            caption=None,
+            photo=None,
+            video=None,
+            voice=None,
+            audio=None,
+            video_note=None,
+            document=None,
+            reply_to_message=None,
+            forward_origin=None,
+            answer=AsyncMock(),
+        )
+
+    # 1. VIP contact: NO auto-reply sent to VIP, owner gets alert
+    async with factory() as s:
+        await get_or_create_contact_profile(s, 3001, business_connection_id="biz-1", full_name="Мама")
+        await update_contact_profile(s, 3001, contact_role="vip")
+
+    vip_msg = make_biz_msg(3001, "Мама", "Позвони как освободишься")
+    await process_business_batch(
+        [vip_msg], session_factory=factory, ai=ai, bot=bot, memes=memes, config=cfg, owner_user_id=500, conn_id="biz-1"
+    )
+    vip_msg.answer.assert_not_called()
+    assert bot.send_message.await_count == 1
+    assert "VIP-контакт" in bot.send_message.call_args.kwargs["text"]
+
+    # 2. Draft mode: NO reply sent to client, draft card sent to owner
+    bot.send_message.reset_mock()
+    async with factory() as s:
+        await update_owner_settings(s, draft_new_contacts=True)
+
+    new_client_msg = make_biz_msg(3002, "Новый Клиент", "Сколько стоит разработка бота?")
+    await process_business_batch(
+        [new_client_msg], session_factory=factory, ai=ai, bot=bot, memes=memes, config=cfg, owner_user_id=500, conn_id="biz-1"
+    )
+    new_client_msg.answer.assert_not_called()
+    assert bot.send_message.await_count == 1
+    assert "Черновик ответа" in bot.send_message.call_args.kwargs["text"]
+
+    # 3. Normal mode + urgent tag: clean reply sent to client (no [URGENT] tag!) + alert to owner
+    bot.send_message.reset_mock()
+    async with factory() as s:
+        await update_owner_settings(s, draft_new_contacts=False)
+
+    normal_msg = make_biz_msg(3003, "Заказчик", "Срочно нужен бот, бюджет есть")
+    await process_business_batch(
+        [normal_msg], session_factory=factory, ai=ai, bot=bot, memes=memes, config=cfg, owner_user_id=500, conn_id="biz-1"
+    )
+    normal_msg.answer.assert_awaited_once()
+    sent_to_client = normal_msg.answer.call_args.args[0]
+    assert "[URGENT" not in sent_to_client
+    assert "Передам владельцу" in sent_to_client
+    assert bot.send_message.await_count == 1
+    assert "Business-уведомление" in bot.send_message.call_args.kwargs["text"]
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_admin_pro_commands_and_armed_reply():
+    from aiogram import Bot, Dispatcher
+    from aiogram.types import Chat, Message as TgMessage, Update, User as TgUser
+    from bot.db.repo import get_or_create_contact_profile
+    from bot.handlers import admin as admin_h
+    from bot.middlewares.db import DbSessionMiddleware
+
+    engine, factory = create_db_engine("sqlite+aiosqlite:///:memory:")
+    await init_db(engine)
+    async with factory() as s:
+        await get_or_create_contact_profile(
+            s, 4444, business_connection_id="biz-xyz", full_name="Клиент Иван"
+        )
+
+    cfg = Config(
+        bot_token="123456:ABCDEF",
+        database_url="sqlite+aiosqlite:///:memory:",
+        groq_api_key="key",
+        admin_ids=frozenset({777}),
+    )
+    dp = Dispatcher(config=cfg, session_factory=factory)
+    dp.message.outer_middleware(DbSessionMiddleware(factory))
+    dp.include_router(admin_h.router)
+
+    bot = MagicMock(spec=Bot)
+    bot.id = 999999
+    sent_calls: list[tuple[int | str | None, str, str | None]] = []
+
+    async def fake_call(method, request_timeout=None):
+        sent_calls.append(
+            (
+                getattr(method, "chat_id", None),
+                getattr(method, "text", ""),
+                getattr(method, "business_connection_id", None),
+            )
+        )
+        return MagicMock()
+
+    bot.side_effect = fake_call
+    bot.send_message = AsyncMock(
+        side_effect=lambda chat_id, text, business_connection_id=None, **kw: sent_calls.append(
+            (chat_id, text, business_connection_id)
+        )
+    )
+
+    def make_update(uid: int, text: str, upd_id: int) -> Update:
+        msg = TgMessage(
+            message_id=upd_id,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=uid, type="private"),
+            from_user=TgUser(id=uid, is_bot=False, first_name="Test"),
+            text=text,
+        )
+        return Update(update_id=upd_id, message=msg)
+
+    await dp.feed_update(bot, make_update(777, "/admin", 10))
+    await dp.feed_update(bot, make_update(777, "/afk За рулём до 19:00", 11))
+    await dp.feed_update(bot, make_update(777, "/kb add Прайс от 30к", 12))
+    await dp.feed_update(bot, make_update(99999, "/admin", 13))  # stranger denied
+
+    # Arm direct reply and verify message goes to client chat 4444 via biz-xyz
+    admin_h.PENDING_OWNER_REPLIES[777] = 4444
+    await dp.feed_update(bot, make_update(777, "Привет, созвонимся в 19:00!", 14))
+
+    assert "Панель управления Telegram Business" in sent_calls[0][1]
+    assert "AFK-статус установлен" in sent_calls[1][1]
+    assert "Добавлено в базу знаний" in sent_calls[2][1]
+    assert "только администратору" in sent_calls[3][1]
+    assert (4444, "Привет, созвонимся в 19:00!", "biz-xyz") in sent_calls
+    assert 777 not in admin_h.PENDING_OWNER_REPLIES
+
+    await engine.dispose()
+
 
 

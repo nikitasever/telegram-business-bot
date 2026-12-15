@@ -215,17 +215,85 @@ async def extract_document_text(message: Message, bot: Bot) -> str | None:
     return None
 
 
+def _extract_reply_and_forward_prefix(message: Message) -> list[str]:
+    """Capture quoted reply text and forwarded origin so LLM sees full conversational context."""
+    parts: list[str] = []
+
+    reply = getattr(message, "reply_to_message", None)
+    if reply is not None:
+        reply_text = (getattr(reply, "text", None) or getattr(reply, "caption", None) or "").strip()
+        reply_author = ""
+        reply_user = getattr(reply, "from_user", None)
+        if reply_user is not None:
+            reply_author = getattr(reply_user, "full_name", "") or getattr(reply_user, "username", "") or ""
+        if reply_text:
+            snippet = reply_text[:300].replace("\n", " ")
+            if reply_author:
+                parts.append(f'[В ответ на сообщение от {reply_author}: "{snippet}"]')
+            else:
+                parts.append(f'[В ответ на сообщение: "{snippet}"]')
+
+    fwd = getattr(message, "forward_origin", None)
+    if fwd is not None:
+        sender_name = ""
+        if getattr(fwd, "sender_user", None):
+            sender_name = getattr(fwd.sender_user, "full_name", "") or ""
+        elif getattr(fwd, "sender_user_name", None):
+            sender_name = fwd.sender_user_name
+        elif getattr(fwd, "chat", None):
+            sender_name = getattr(fwd.chat, "title", "") or ""
+        if sender_name:
+            parts.append(f"[Переслано от: {sender_name}]")
+        else:
+            parts.append("[Пересланное сообщение]")
+
+    return parts
+
+
+def merge_extracted_contents(items: list[ExtractedContent]) -> ExtractedContent:
+    """Merge a burst of debounced messages or a photo album into a single multimodal turn."""
+    if not items:
+        return ExtractedContent(full_text="")
+    if len(items) == 1:
+        return items[0]
+
+    texts: list[str] = []
+    images: list[str] = []
+    media_type: str | None = None
+    file_id: str | None = None
+    file_name: str | None = None
+
+    for item in items:
+        if item.full_text:
+            texts.append(item.full_text)
+        for img in item.images_base64:
+            if len(images) < 3:
+                images.append(img)
+        if media_type is None and item.media_type:
+            media_type = item.media_type
+            file_id = item.file_id
+            file_name = item.file_name
+
+    return ExtractedContent(
+        full_text="\n".join(texts).strip(),
+        images_base64=images,
+        media_type=media_type,
+        file_id=file_id,
+        file_name=file_name,
+    )
+
+
 async def extract_message_content(
     message: Message, bot: Bot, ai: "AIClient"
 ) -> ExtractedContent:
     """
-    Extract text, images, video frames + speech, voice transcripts, or document text
-    from any Telegram message with single-download media handling.
+    Extract text, reply/forward context, images, video frames + speech, voice transcripts,
+    or document text from any Telegram message with single-download media handling.
     """
     text = (message.text or message.caption or "").strip()
     media_type, file_id, file_name = detect_media(message)
     images_base64: list[str] = []
-    extra_parts: list[str] = []
+    extra_parts: list[str] = _extract_reply_and_forward_prefix(message)
 
     # 1. Photo or image document
     if message.photo:

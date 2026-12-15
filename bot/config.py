@@ -60,6 +60,9 @@ class Config:
     admin_ids: frozenset[int] = field(default_factory=frozenset)
     gemini_api_key: str | None = None
     business_auto_pause_minutes: int = 30
+    business_debounce_seconds: float = 4.0
+    business_debounce_max_seconds: float = 12.0
+    owner_timezone: str = "Europe/Moscow"
     max_context_messages: int = 24
     max_context_chars: int = 12000
     default_voice_mode: str = "off"  # off | short | always
@@ -108,6 +111,13 @@ class Config:
             business_auto_pause_minutes=_parse_positive_int(
                 os.getenv("BUSINESS_AUTO_PAUSE_MINUTES"), 30, "BUSINESS_AUTO_PAUSE_MINUTES"
             ),
+            business_debounce_seconds=max(
+                0.0, float(os.getenv("BUSINESS_DEBOUNCE_SECONDS") or 4.0)
+            ),
+            business_debounce_max_seconds=max(
+                1.0, float(os.getenv("BUSINESS_DEBOUNCE_MAX_SECONDS") or 12.0)
+            ),
+            owner_timezone=(os.getenv("OWNER_TIMEZONE") or "Europe/Moscow").strip(),
             max_context_messages=_parse_positive_int(
                 os.getenv("MAX_CONTEXT_MESSAGES"), 24, "MAX_CONTEXT_MESSAGES"
             ),

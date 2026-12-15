@@ -8,9 +8,10 @@ from bot.ai_client import AIClient
 from bot.config import Config
 from bot.db.engine import create_db_engine
 from bot.db.migrations import init_db
-from bot.handlers import business, history, messages, search, start
+from bot.handlers import admin, business, history, messages, search, start
 from bot.memes import MemeClient
 from bot.middlewares.db import DbSessionMiddleware
+from bot.services.debouncer import MessageDebouncer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -24,6 +25,11 @@ USER_COMMANDS = [
 ]
 
 ADMIN_COMMANDS = USER_COMMANDS + [
+    BotCommand(command="admin", description="[Admin] Панель Business-бота"),
+    BotCommand(command="afk", description="[Admin] AFK-статус для лички"),
+    BotCommand(command="kb", description="[Admin] База знаний о себе"),
+    BotCommand(command="digest", description="[Admin] Дайджест лички за 24ч"),
+    BotCommand(command="note", description="[Admin] Заметка о контакте"),
     BotCommand(command="search", description="[Admin] Поиск по сообщениям"),
     BotCommand(command="find", description="[Admin] Поиск медиа"),
     BotCommand(command="users", description="[Admin] Список пользователей"),
@@ -51,7 +57,7 @@ async def main() -> None:
     config = Config.from_env()
     if not config.admin_ids:
         logger.warning(
-            "ADMIN_IDS is not configured; admin commands (/search, /find, /users, /stats) "
+            "ADMIN_IDS is not configured; admin commands (/admin, /search, /find, /users, /stats) "
             "are restricted to verified Telegram Business owners only."
         )
 
@@ -67,9 +73,19 @@ async def main() -> None:
         gemini_api_key=config.gemini_api_key,
     )
     memes = MemeClient()
+    debouncer = MessageDebouncer(
+        debounce_seconds=config.business_debounce_seconds,
+        max_wait_seconds=config.business_debounce_max_seconds,
+    )
 
     bot = Bot(token=config.bot_token)
-    dp = Dispatcher(ai=ai, memes=memes, config=config)
+    dp = Dispatcher(
+        ai=ai,
+        memes=memes,
+        config=config,
+        debouncer=debouncer,
+        session_factory=session_factory,
+    )
 
     db_mw = DbSessionMiddleware(session_factory)
     dp.message.outer_middleware(db_mw)
@@ -79,6 +95,7 @@ async def main() -> None:
     dp.callback_query.outer_middleware(db_mw)
 
     dp.include_router(business.router)
+    dp.include_router(admin.router)
     dp.include_router(start.router)
     dp.include_router(search.router)
     dp.include_router(history.router)
@@ -86,7 +103,13 @@ async def main() -> None:
 
     await _register_commands(bot, config.admin_ids)
 
-    logger.info("Bot started (admin_ids=%d, gemini_fallback=%s)", len(config.admin_ids), bool(config.gemini_api_key))
+    logger.info(
+        "Bot started (admin_ids=%d, debounce=%.1fs, tz=%s, gemini_fallback=%s)",
+        len(config.admin_ids),
+        config.business_debounce_seconds,
+        config.owner_timezone,
+        bool(config.gemini_api_key),
+    )
     try:
         await dp.start_polling(
             bot,
@@ -99,6 +122,7 @@ async def main() -> None:
             ],
         )
     finally:
+        await debouncer.shutdown()
         await ai.close()
         await memes.close()
         await engine.dispose()

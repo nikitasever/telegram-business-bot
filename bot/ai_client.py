@@ -209,8 +209,9 @@ class AIClient:
         persona: str = "assistant",
         is_business: bool = False,
         memes_enabled: bool = True,
+        system_prompt_override: str | None = None,
     ) -> AIReply:
-        system_prompt = self.build_system_prompt(
+        system_prompt = system_prompt_override or self.build_system_prompt(
             persona=persona,
             is_business=is_business,
             memes_enabled=memes_enabled,
@@ -310,6 +311,52 @@ class AIClient:
             except Exception as e:
                 logger.debug("Primary reaction pick skipped: %s", e)
         return None
+
+    async def complete_utility(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int = 700,
+        temperature: float = 0.3,
+    ) -> str:
+        """Fast utility completion for background dossier summaries, draft rewrites, and digests."""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        for model in GROQ_TEXT_MODELS:
+            try:
+                response = await self.client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
+                content = clean_reply_artifacts(response.choices[0].message.content or "")
+                if content:
+                    return content
+            except Exception as e:
+                logger.debug("Utility model %s failed: %s", model, e)
+
+        if self.primary and self.primary_models:
+            extra = self._primary_extra_kwargs()
+            for model in self.primary_models:
+                try:
+                    response = await self.primary.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_tokens=max(max_tokens, 1600) if extra else max_tokens,
+                        temperature=temperature,
+                        **extra,
+                    )
+                    choices = getattr(response, "choices", None)
+                    content = clean_reply_artifacts(choices[0].message.content or "") if choices else ""
+                    if content:
+                        return content
+                except Exception as e:
+                    logger.debug("Primary utility model %s failed: %s", model, e)
+        return ""
 
     def _primary_extra_kwargs(self) -> dict:
         if self.primary and "openrouter.ai" in str(self.primary.base_url):

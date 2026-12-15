@@ -4,7 +4,7 @@ import logging
 from aiogram import Router
 from aiogram.enums import ParseMode
 from aiogram.filters import BaseFilter, Command
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import Config
@@ -37,22 +37,21 @@ class AdminOnlyFilter(BaseFilter):
 
     async def __call__(
         self,
-        message: Message,
+        event: Message | CallbackQuery,
         config: Config,
         session: AsyncSession | None = None,
     ) -> bool:
-        if not message.from_user:
+        if not event.from_user:
             return False
-        user_id = message.from_user.id
+        user_id = event.from_user.id
         if user_id in config.admin_ids:
             return True
         if session is not None and await is_business_owner(session, user_id):
             return True
         logger.warning(
-            "Unauthorized admin command attempt by user_id=%s (%s): %s",
+            "Unauthorized admin action attempt by user_id=%s (%s)",
             user_id,
-            message.from_user.username,
-            (message.text or "")[:64],
+            event.from_user.username,
         )
         return False
 
