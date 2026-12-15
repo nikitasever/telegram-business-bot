@@ -18,10 +18,16 @@ POSTGRES_MIGRATIONS = [
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_error BOOLEAN NOT NULL DEFAULT FALSE",
     # Users extensions
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_mode VARCHAR(16) NOT NULL DEFAULT 'off'",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS voice_speaker VARCHAR(16) NOT NULL DEFAULT 'dmitry'",
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS model_tier VARCHAR(16) NOT NULL DEFAULT 'fast'",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS memes_enabled BOOLEAN NOT NULL DEFAULT TRUE",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS persona VARCHAR(32) NOT NULL DEFAULT 'assistant'",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS context_cleared_at TIMESTAMPTZ",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+    # OwnerSettings extensions
+    "ALTER TABLE owner_settings ADD COLUMN IF NOT EXISTS business_voice_mode VARCHAR(16) NOT NULL DEFAULT 'off'",
+    "ALTER TABLE owner_settings ADD COLUMN IF NOT EXISTS business_voice_speaker VARCHAR(16) NOT NULL DEFAULT 'dmitry'",
+    "ALTER TABLE owner_settings ADD COLUMN IF NOT EXISTS business_model_tier VARCHAR(16) NOT NULL DEFAULT 'fast'",
     # Indexes
     "CREATE INDEX IF NOT EXISTS ix_messages_tg_created ON messages (telegram_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS ix_messages_biz_created ON messages (is_business, created_at DESC)",

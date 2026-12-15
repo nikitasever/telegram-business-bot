@@ -16,9 +16,11 @@ from bot.db.repo import (
 from bot.formatting import keep_typing, send_formatted_reply
 from bot.memes import MemeClient
 from bot.services.conversation import (
+    _finalize_streamed_message,
     build_reply_keyboard,
     process_incoming_message,
     send_voice_reply,
+    stream_to_telegram,
 )
 
 router = Router()
@@ -38,8 +40,19 @@ async def cb_tts(callback: CallbackQuery, session: AsyncSession, bot: Bot) -> No
         await callback.answer("Сообщение не найдено", show_alert=True)
         return
 
-    await callback.answer("🎙 Озвучиваю ответ...")
-    ok = await send_voice_reply(callback.message, bot, record.bot_reply)
+    user = await get_or_create_user(
+        session=session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+    )
+    await callback.answer("🎙 Озвучиваю живым голосом...")
+    ok = await send_voice_reply(
+        callback.message,
+        bot,
+        record.bot_reply,
+        speaker=user.voice_speaker or "dmitry",
+    )
     if not ok:
         await callback.message.answer("⚠️ Не удалось синтезировать голосовое сообщение.")
 
@@ -73,25 +86,26 @@ async def cb_regenerate(
         default_voice_mode=config.default_voice_mode,
     )
 
-    async with keep_typing(bot, callback.message.chat.id, action=ChatAction.TYPING):
-        chat_history = await get_chat_context(
-            session,
-            callback.from_user.id,
-            limit=config.max_context_messages,
-            max_chars=config.max_context_chars,
-            cleared_after=user.context_cleared_at,
-        )
-        # Drop the last assistant turn if it matches the message being regenerated
-        if len(chat_history) >= 2 and chat_history[-1]["content"] == record.bot_reply:
-            chat_history = chat_history[:-2]
+    chat_history = await get_chat_context(
+        session,
+        callback.from_user.id,
+        limit=config.max_context_messages,
+        max_chars=config.max_context_chars,
+        cleared_after=user.context_cleared_at,
+    )
+    if len(chat_history) >= 2 and chat_history[-1]["content"] == record.bot_reply:
+        chat_history = chat_history[:-2]
 
-        ai_reply = await ai.generate_reply(
-            user_message=record.text,
-            chat_history=chat_history,
-            persona=user.persona,
-            is_business=False,
-            memes_enabled=user.memes_enabled,
-        )
+    ai_reply, live_msg = await stream_to_telegram(
+        callback.message,
+        bot,
+        ai,
+        user_message=record.text,
+        chat_history=chat_history,
+        persona=user.persona,
+        memes_enabled=user.memes_enabled,
+        model_tier=user.model_tier,
+    )
 
     saved = await save_message(
         session=session,
@@ -102,11 +116,11 @@ async def cb_regenerate(
         is_business=False,
         is_error=ai_reply.is_error,
     )
-    await send_formatted_reply(
+    await _finalize_streamed_message(
         callback.message,
+        live_msg,
         ai_reply.text,
         reply_markup=build_reply_keyboard(saved.id, is_error=ai_reply.is_error),
-        use_html=True,
     )
 
 

@@ -30,6 +30,16 @@ VOICE_LABELS = {
     "always": "🔊 Всегда (кроме кода)",
 }
 
+SPEAKER_LABELS = {
+    "dmitry": "🎙 Дмитрий (живой муж.)",
+    "svetlana": "🎙 Светлана (живой жен.)",
+}
+
+TIER_LABELS = {
+    "fast": "⚡ Быстрая (~1–2 сек)",
+    "smart": "🧠 Умная (глубокий анализ)",
+}
+
 
 def _start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -49,19 +59,26 @@ def _start_keyboard() -> InlineKeyboardMarkup:
 def _settings_text(user: User) -> str:
     persona = PERSONA_LABELS.get(user.persona, user.persona)
     voice = VOICE_LABELS.get(user.voice_mode, user.voice_mode)
+    speaker = SPEAKER_LABELS.get(user.voice_speaker or "dmitry", "🎙 Дмитрий")
+    tier = TIER_LABELS.get(user.model_tier or "fast", "⚡ Быстрая")
     memes = "✅ Включены" if user.memes_enabled else "❌ Выключены"
     return (
         "<b>⚙️ Настройки бота</b>\n\n"
         f"• <b>Режим общения:</b> {persona}\n"
+        f"• <b>Скорость / модель:</b> {tier}\n"
         f"• <b>Голосовые ответы:</b> {voice}\n"
+        f"• <b>Нейроголос:</b> {speaker}\n"
         f"• <b>Мемы:</b> {memes}\n\n"
-        "<i>Совет: озвучить любой ответ можно в 1 клик кнопкой «🔊 Озвучить» под сообщением.</i>"
+        "<i>Ответы стримятся в реальном времени. Озвучить любой ответ можно кнопкой «🔊 Озвучить».</i>"
     )
 
 
 def _settings_keyboard(user: User) -> InlineKeyboardMarkup:
     def _mark(active: bool, label: str) -> str:
         return f"• {label} ✓" if active else label
+
+    speaker = user.voice_speaker or "dmitry"
+    tier = user.model_tier or "fast"
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -87,7 +104,17 @@ def _settings_keyboard(user: User) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text=_mark(user.voice_mode == "off", "🔇 Голос: кнопка"),
+                    text=_mark(tier == "fast", "⚡ Быстрая"),
+                    callback_data="set_tier:fast",
+                ),
+                InlineKeyboardButton(
+                    text=_mark(tier == "smart", "🧠 Умная"),
+                    callback_data="set_tier:smart",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=_mark(user.voice_mode == "off", "🔇 Кнопка"),
                     callback_data="set_voice:off",
                 ),
                 InlineKeyboardButton(
@@ -101,10 +128,20 @@ def _settings_keyboard(user: User) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text=_mark(speaker == "dmitry", "🎙 Дмитрий"),
+                    callback_data="set_speaker:dmitry",
+                ),
+                InlineKeyboardButton(
+                    text=_mark(speaker == "svetlana", "🎙 Светлана"),
+                    callback_data="set_speaker:svetlana",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
                     text=f"🎭 Мемы: {'ВКЛ ✅' if user.memes_enabled else 'ВЫКЛ ❌'}",
                     callback_data="toggle_memes",
                 ),
-                InlineKeyboardButton(text="🗑 Сбросить контекст", callback_data="clear_ctx"),
+                InlineKeyboardButton(text="🗑 Сброс", callback_data="clear_ctx"),
             ],
         ]
     )
@@ -278,6 +315,46 @@ async def cb_set_voice(callback: CallbackQuery, session: AsyncSession, config: C
             reply_markup=_settings_keyboard(user),
         )
     await callback.answer("Настройка голоса обновлена")
+
+
+@router.callback_query(F.data.startswith("set_speaker:"))
+async def cb_set_speaker(callback: CallbackQuery, session: AsyncSession, config: Config) -> None:
+    speaker = callback.data.split(":", 1)[1]
+    await get_or_create_user(
+        session=session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+        default_voice_mode=config.default_voice_mode,
+    )
+    user = await update_user_settings(session, callback.from_user.id, voice_speaker=speaker)
+    if user:
+        await callback.message.edit_text(
+            _settings_text(user),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_settings_keyboard(user),
+        )
+    await callback.answer("Нейроголос обновлён")
+
+
+@router.callback_query(F.data.startswith("set_tier:"))
+async def cb_set_tier(callback: CallbackQuery, session: AsyncSession, config: Config) -> None:
+    tier = callback.data.split(":", 1)[1]
+    await get_or_create_user(
+        session=session,
+        telegram_id=callback.from_user.id,
+        username=callback.from_user.username,
+        full_name=callback.from_user.full_name,
+        default_voice_mode=config.default_voice_mode,
+    )
+    user = await update_user_settings(session, callback.from_user.id, model_tier=tier)
+    if user:
+        await callback.message.edit_text(
+            _settings_text(user),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_settings_keyboard(user),
+        )
+    await callback.answer("Режим модели обновлён")
 
 
 @router.callback_query(F.data == "toggle_memes")

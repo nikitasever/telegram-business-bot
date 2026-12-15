@@ -638,7 +638,57 @@ async def test_dispatcher_admin_pro_commands_and_armed_reply():
     assert (4444, "Привет, созвонимся в 19:00!", "biz-xyz") in sent_calls
     assert 777 not in admin_h.PENDING_OWNER_REPLIES
 
+    # Guided admin button inputs (afk, kb_add, note, search)
+    admin_h.ADMIN_INPUT_STATE[777] = ("afk", None)
+    await dp.feed_update(bot, make_update(777, "В самолёте до 22:00", 15))
+    assert any("В самолёте до 22:00" in c[1] for c in sent_calls)
+
+    admin_h.ADMIN_INPUT_STATE[777] = ("kb_add", None)
+    await dp.feed_update(bot, make_update(777, "Консультация 5000 руб", 16))
+    assert any("Консультация 5000 руб" in c[1] for c in sent_calls)
+
+    admin_h.ADMIN_INPUT_STATE[777] = ("note", 4444)
+    await dp.feed_update(bot, make_update(777, "Постоянный клиент", 17))
+    assert any("Постоянный клиент" in c[1] for c in sent_calls)
+
     await engine.dispose()
+
+
+def test_neural_tts_voice_resolution_and_emoji_strip():
+    from bot.tts import resolve_edge_voice
+
+    assert resolve_edge_voice("ru", "dmitry") == "ru-RU-DmitryNeural"
+    assert resolve_edge_voice("ru", "svetlana") == "ru-RU-SvetlanaNeural"
+    assert resolve_edge_voice("en", "dmitry") == "en-US-AndrewMultilingualNeural"
+    cleaned = prepare_text_for_tts("Привет! 🚀🔥 Всё работает.")
+    assert "🚀" not in cleaned
+    assert "Привет!" in cleaned
+
+
+@pytest.mark.asyncio
+async def test_ai_stream_reply_yields_progressive_chunks_and_final():
+    ai = AIClient(api_key="test-key")
+
+    async def fake_stream():
+        for tok in ["Привет, ", "это ", "стриминг!", "\n[MEME:success]"]:
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=tok))])
+
+    ai.client.chat.completions.create = AsyncMock(return_value=fake_stream())
+
+    partials = []
+    final = None
+    async for text, reply in ai.stream_reply("Тест", model_tier="fast", memes_enabled=True):
+        if reply is None:
+            partials.append(text)
+        else:
+            final = reply
+
+    assert len(partials) >= 3
+    assert final is not None
+    assert final.text == "Привет, это стриминг!"
+    assert final.meme_query == "success"
+    assert not final.is_error
+    await ai.close()
 
 
 

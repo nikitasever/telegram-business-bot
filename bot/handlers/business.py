@@ -197,6 +197,7 @@ async def process_business_batch(
             owner_settings.draft_new_contacts and is_new_contact
         )
 
+        biz_tier = owner_settings.business_model_tier or "fast"
         if is_draft_mode:
             ai_reply = await ai.generate_reply(
                 user_message=merged.full_text,
@@ -204,6 +205,7 @@ async def process_business_batch(
                 images_base64=merged.images_base64 or None,
                 is_business=True,
                 memes_enabled=False,
+                model_tier=biz_tier,
                 system_prompt_override=system_prompt,
             )
         else:
@@ -219,6 +221,7 @@ async def process_business_batch(
                     images_base64=merged.images_base64 or None,
                     is_business=True,
                     memes_enabled=user.memes_enabled,
+                    model_tier=biz_tier,
                     system_prompt_override=system_prompt,
                 )
 
@@ -288,9 +291,16 @@ async def process_business_batch(
             except Exception as e:
                 logger.warning("Failed to send business meme: %s", e)
 
-        # Optional Business TTS
-        if should_auto_voice(clean_reply, config.business_voice_mode, is_error=ai_reply.is_error):
-            await send_voice_reply(last_msg, bot, clean_reply, business_connection_id=conn_id)
+        # Optional Business neural TTS (configurable live from /admin)
+        biz_voice_mode = owner_settings.business_voice_mode or config.business_voice_mode
+        if should_auto_voice(clean_reply, biz_voice_mode, is_error=ai_reply.is_error):
+            await send_voice_reply(
+                last_msg,
+                bot,
+                clean_reply,
+                speaker=owner_settings.business_voice_speaker or "dmitry",
+                business_connection_id=conn_id,
+            )
 
         # Smart owner alert for new contacts / leads / urgent topics
         if owner_settings.alerts_enabled:

@@ -16,6 +16,8 @@ from bot.db.models import (
 )
 
 VALID_VOICE_MODES = {"off", "short", "always"}
+VALID_VOICE_SPEAKERS = {"dmitry", "svetlana"}
+VALID_MODEL_TIERS = {"fast", "smart"}
 VALID_PERSONAS = {"assistant", "business", "friendly", "coder"}
 VALID_CONTACT_ROLES = {"default", "client", "friend", "vip", "draft", "ignore"}
 
@@ -70,6 +72,8 @@ async def update_user_settings(
     telegram_id: int,
     *,
     voice_mode: str | None = None,
+    voice_speaker: str | None = None,
+    model_tier: str | None = None,
     memes_enabled: bool | None = None,
     persona: str | None = None,
 ) -> User | None:
@@ -80,6 +84,10 @@ async def update_user_settings(
 
     if voice_mode is not None and voice_mode in VALID_VOICE_MODES:
         user.voice_mode = voice_mode
+    if voice_speaker is not None and voice_speaker in VALID_VOICE_SPEAKERS:
+        user.voice_speaker = voice_speaker
+    if model_tier is not None and model_tier in VALID_MODEL_TIERS:
+        user.model_tier = model_tier
     if memes_enabled is not None:
         user.memes_enabled = memes_enabled
     if persona is not None and persona in VALID_PERSONAS:
@@ -421,6 +429,9 @@ async def update_owner_settings(
     draft_new_contacts: bool | None = None,
     spam_filter_enabled: bool | None = None,
     alerts_enabled: bool | None = None,
+    business_voice_mode: str | None = None,
+    business_voice_speaker: str | None = None,
+    business_model_tier: str | None = None,
 ) -> OwnerSettings:
     settings = await get_owner_settings(session)
     if afk_status is not ...:
@@ -433,6 +444,12 @@ async def update_owner_settings(
         settings.spam_filter_enabled = spam_filter_enabled
     if alerts_enabled is not None:
         settings.alerts_enabled = alerts_enabled
+    if business_voice_mode is not None and business_voice_mode in VALID_VOICE_MODES:
+        settings.business_voice_mode = business_voice_mode
+    if business_voice_speaker is not None and business_voice_speaker in VALID_VOICE_SPEAKERS:
+        settings.business_voice_speaker = business_voice_speaker
+    if business_model_tier is not None and business_model_tier in VALID_MODEL_TIERS:
+        settings.business_model_tier = business_model_tier
     await session.commit()
     await session.refresh(settings)
     return settings
@@ -581,13 +598,44 @@ async def increment_contact_message_count(session: AsyncSession, chat_id: int) -
     return profile.messages_since_summary
 
 
-async def list_business_contacts(session: AsyncSession, limit: int = 20) -> list[ContactProfile]:
+async def list_business_contacts(
+    session: AsyncSession, limit: int = 20, offset: int = 0
+) -> list[ContactProfile]:
     result = await session.execute(
         select(ContactProfile)
         .order_by(ContactProfile.last_message_at.desc(), ContactProfile.chat_id.desc())
+        .offset(offset)
         .limit(limit)
     )
     return list(result.scalars().all())
+
+
+async def count_business_contacts(session: AsyncSession) -> int:
+    result = await session.execute(select(sqla_func.count(ContactProfile.chat_id)))
+    return result.scalar() or 0
+
+
+async def list_pending_drafts(session: AsyncSession, limit: int = 10) -> list[BusinessDraft]:
+    result = await session.execute(
+        select(BusinessDraft)
+        .where(BusinessDraft.status == "pending")
+        .order_by(BusinessDraft.created_at.desc(), BusinessDraft.id.desc())
+        .limit(limit)
+    )
+    return list(result.scalars().all())
+
+
+async def count_active_pauses(session: AsyncSession) -> int:
+    now = datetime.now(timezone.utc)
+    result = await session.execute(
+        select(sqla_func.count(BusinessChatPause.chat_id)).where(
+            or_(
+                BusinessChatPause.permanently_paused.is_(True),
+                BusinessChatPause.paused_until > now,
+            )
+        )
+    )
+    return result.scalar() or 0
 
 
 # ---- Business drafts (Approve Mode) ----

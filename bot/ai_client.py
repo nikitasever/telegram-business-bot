@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
+from typing import AsyncIterator
 
 import aiohttp
 from groq import APIConnectionError, APITimeoutError, AsyncGroq, RateLimitError
@@ -209,6 +210,7 @@ class AIClient:
         persona: str = "assistant",
         is_business: bool = False,
         memes_enabled: bool = True,
+        model_tier: str = "fast",
         system_prompt_override: str | None = None,
     ) -> AIReply:
         system_prompt = system_prompt_override or self.build_system_prompt(
@@ -233,6 +235,7 @@ class AIClient:
                     system_prompt=system_prompt,
                     chat_history=chat_history,
                     max_tokens=max_tokens,
+                    model_tier=model_tier,
                 )
 
             cleaned_raw = clean_reply_artifacts(raw_text)
@@ -252,6 +255,113 @@ class AIClient:
                 "Нажмите «🔄 Повторить» или попробуйте через пару секунд."
             )
             return AIReply(text=fallback, meme_query=None, model_used="fallback", is_error=True)
+
+    async def stream_reply(
+        self,
+        user_message: str,
+        *,
+        chat_history: list[dict[str, str]] | None = None,
+        persona: str = "assistant",
+        is_business: bool = False,
+        memes_enabled: bool = True,
+        model_tier: str = "fast",
+        system_prompt_override: str | None = None,
+    ) -> AsyncIterator[tuple[str, AIReply | None]]:
+        """
+        Stream progressive text chunks as `(partial_text, None)` and finish with `(final_text, AIReply)`.
+        Respects `model_tier`: 'fast' prefers Groq (~0.8-2s), 'smart' prefers OpenRouter flagship.
+        """
+        system_prompt = system_prompt_override or self.build_system_prompt(
+            persona=persona,
+            is_business=is_business,
+            memes_enabled=memes_enabled,
+        )
+        max_tokens = 1200 if is_business else 2400
+        messages: list[dict] = [{"role": "system", "content": system_prompt}]
+        if chat_history:
+            messages.extend(chat_history)
+        messages.append({"role": "user", "content": user_message})
+
+        # Build ordered (provider_name, client, model, extra_kwargs, tok_limit) plan
+        groq_plan = [
+            ("groq", self.client, m, {}, max_tokens) for m in GROQ_TEXT_MODELS
+        ]
+        primary_plan = []
+        if self.primary and self.primary_models:
+            extra = self._primary_extra_kwargs()
+            p_max = max(max_tokens, 3000) if extra else max_tokens
+            primary_plan = [
+                ("primary", self.primary, m, extra, p_max) for m in self.primary_models
+            ]
+
+        plan = (groq_plan + primary_plan) if model_tier == "fast" else (primary_plan + groq_plan)
+
+        for provider, cli, model, extra, tok_limit in plan:
+            accumulated: list[str] = []
+            try:
+                logger.info("Streaming %s model: %s (tier=%s)", provider, model, model_tier)
+                stream = await cli.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_tokens=tok_limit,
+                    temperature=0.72,
+                    stream=True,
+                    **extra,
+                )
+                async for event in stream:
+                    choices = getattr(event, "choices", None)
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    token = getattr(delta, "content", None) if delta else None
+                    if token:
+                        accumulated.append(token)
+                        partial = clean_reply_artifacts("".join(accumulated))
+                        if partial:
+                            yield partial, None
+
+                full_raw = clean_reply_artifacts("".join(accumulated))
+                if full_raw:
+                    clean_text, meme_query = self.extract_meme(full_raw)
+                    if not clean_text:
+                        clean_text = "Готово!"
+                    if not memes_enabled:
+                        meme_query = None
+                    final = AIReply(
+                        text=clean_text,
+                        meme_query=meme_query,
+                        model_used=model,
+                        is_error=False,
+                    )
+                    yield clean_text, final
+                    return
+                logger.warning("Streamed model %s returned empty text", model)
+            except Exception as e:
+                logger.warning("Stream %s/%s failed: %s", provider, model, e)
+                # If we already emitted partial tokens, finalize what we have rather than restarting mid-sentence
+                partial_raw = clean_reply_artifacts("".join(accumulated))
+                if len(partial_raw) > 40:
+                    clean_text, meme_query = self.extract_meme(partial_raw)
+                    final = AIReply(
+                        text=clean_text or partial_raw,
+                        meme_query=meme_query if memes_enabled else None,
+                        model_used=model,
+                        is_error=False,
+                    )
+                    yield final.text, final
+                    return
+
+        # Last-resort non-streaming fallback (includes Gemini if configured)
+        fallback_reply = await self.generate_reply(
+            user_message,
+            chat_history=chat_history,
+            persona=persona,
+            is_business=is_business,
+            memes_enabled=memes_enabled,
+            model_tier=model_tier,
+            system_prompt_override=system_prompt,
+        )
+        yield fallback_reply.text, fallback_reply
 
     async def transcribe_audio(self, audio_bytes: bytes, filename: str = "audio.ogg") -> str:
         """Transcribe audio directly from memory bytes (no temp files, auto language detection)."""
@@ -370,6 +480,7 @@ class AIClient:
         system_prompt: str,
         chat_history: list[dict[str, str]] | None,
         max_tokens: int,
+        model_tier: str = "fast",
     ) -> tuple[str, str]:
         messages: list[dict] = [{"role": "system", "content": system_prompt}]
         if chat_history:
@@ -379,10 +490,11 @@ class AIClient:
         last_error: Exception | None = None
         fallback_glitched: tuple[str, str] | None = None
 
-        # 1. Try primary OpenAI-compatible provider (e.g. OpenRouter / custom LLM_BASE_URL)
-        if self.primary and self.primary_models:
+        async def _try_primary() -> tuple[str, str] | None:
+            nonlocal last_error, fallback_glitched
+            if not (self.primary and self.primary_models):
+                return None
             extra = self._primary_extra_kwargs()
-            # Reasoning models on OpenRouter need extra token headroom for thinking + answer
             primary_max_tokens = max(max_tokens, 3000) if extra else max_tokens
             for model in self.primary_models:
                 try:
@@ -406,36 +518,45 @@ class AIClient:
                 except Exception as e:
                     last_error = e
                     logger.warning("Primary model %s failed: %s", model, e)
+            return None
 
-        # 2. Fallback to Groq native text chain
-        for model in GROQ_TEXT_MODELS:
-            for attempt in range(2):
-                try:
-                    logger.info("Trying Groq model: %s", model)
-                    response = await self.client.chat.completions.create(
-                        model=model,
-                        messages=messages,
-                        max_tokens=max_tokens,
-                        temperature=0.7,
-                    )
-                    content = (response.choices[0].message.content or "").strip()
-                    if not content:
-                        raise RuntimeError(f"Empty response from {model}")
-                    if not has_foreign_script(content):
-                        return content, model
-                    fallback_glitched = fallback_glitched or (content, model)
-                    break
-                except (RateLimitError, APITimeoutError, APIConnectionError) as e:
-                    last_error = e
-                    logger.warning("Transient Groq error on %s (attempt %d): %s", model, attempt + 1, e)
-                    if attempt == 0:
-                        await asyncio.sleep(0.8)
-                        continue
-                    break
-                except Exception as e:
-                    last_error = e
-                    logger.warning("Groq model %s failed: %s", model, e)
-                    break
+        async def _try_groq() -> tuple[str, str] | None:
+            nonlocal last_error, fallback_glitched
+            for model in GROQ_TEXT_MODELS:
+                for attempt in range(2):
+                    try:
+                        logger.info("Trying Groq model: %s", model)
+                        response = await self.client.chat.completions.create(
+                            model=model,
+                            messages=messages,
+                            max_tokens=max_tokens,
+                            temperature=0.7,
+                        )
+                        content = (response.choices[0].message.content or "").strip()
+                        if not content:
+                            raise RuntimeError(f"Empty response from {model}")
+                        if not has_foreign_script(content):
+                            return content, model
+                        fallback_glitched = fallback_glitched or (content, model)
+                        break
+                    except (RateLimitError, APITimeoutError, APIConnectionError) as e:
+                        last_error = e
+                        logger.warning("Transient Groq error on %s (attempt %d): %s", model, attempt + 1, e)
+                        if attempt == 0:
+                            await asyncio.sleep(0.8)
+                            continue
+                        break
+                    except Exception as e:
+                        last_error = e
+                        logger.warning("Groq model %s failed: %s", model, e)
+                        break
+            return None
+
+        order = (_try_groq, _try_primary) if model_tier == "fast" else (_try_primary, _try_groq)
+        for runner in order:
+            res = await runner()
+            if res is not None:
+                return res
 
         if fallback_glitched:
             return fallback_glitched
