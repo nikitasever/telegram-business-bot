@@ -72,11 +72,11 @@ async def main() -> None:
     dp = Dispatcher(ai=ai, memes=memes, config=config)
 
     db_mw = DbSessionMiddleware(session_factory)
-    dp.message.middleware(db_mw)
-    dp.business_message.middleware(db_mw)
-    dp.business_connection.middleware(db_mw)
-    dp.edited_business_message.middleware(db_mw)
-    dp.callback_query.middleware(db_mw)
+    dp.message.outer_middleware(db_mw)
+    dp.business_message.outer_middleware(db_mw)
+    dp.business_connection.outer_middleware(db_mw)
+    dp.edited_business_message.outer_middleware(db_mw)
+    dp.callback_query.outer_middleware(db_mw)
 
     dp.include_router(business.router)
     dp.include_router(start.router)

@@ -214,9 +214,9 @@ async def test_admin_only_filter_blocks_strangers_and_allows_admin_or_owner(db_s
     admin_msg = SimpleNamespace(from_user=SimpleNamespace(id=777, username="admin"), text="/users")
     owner_msg = SimpleNamespace(from_user=SimpleNamespace(id=888, username="owner"), text="/users")
 
-    assert await flt(stranger_msg, db_session, config) is False
-    assert await flt(admin_msg, db_session, config) is True
-    assert await flt(owner_msg, db_session, config) is True
+    assert await flt(stranger_msg, config, db_session) is False
+    assert await flt(admin_msg, config, db_session) is True
+    assert await flt(owner_msg, config, db_session) is True
 
 
 @pytest.mark.asyncio
@@ -305,4 +305,69 @@ async def test_main_module_imports_cleanly():
     assert callable(main_mod.main)
     assert len(main_mod.USER_COMMANDS) >= 5
     assert len(main_mod.ADMIN_COMMANDS) > len(main_mod.USER_COMMANDS)
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_full_routing_stats_users_history():
+    from aiogram import Bot, Dispatcher
+    from aiogram.types import Chat, Message as TgMessage, Update, User as TgUser
+    from bot.handlers import history as history_h, search as search_h, start as start_h
+    from bot.middlewares.db import DbSessionMiddleware
+
+    engine, factory = create_db_engine("sqlite+aiosqlite:///:memory:")
+    await init_db(engine)
+    async with factory() as s:
+        await get_or_create_user(s, 777, "admin", "Admin User")
+        await save_message(s, 777, "Тестовое обращение", "Ответ")
+
+    cfg = Config(
+        bot_token="123456:ABCDEF",
+        database_url="sqlite+aiosqlite:///:memory:",
+        groq_api_key="key",
+        admin_ids=frozenset({777}),
+    )
+    dp = Dispatcher(config=cfg)
+    dp.message.outer_middleware(DbSessionMiddleware(factory))
+    dp.include_router(start_h.router)
+    dp.include_router(search_h.router)
+    dp.include_router(history_h.router)
+
+    bot = MagicMock(spec=Bot)
+    bot.id = 999999
+    sent_texts: list[str] = []
+
+    async def fake_call(method, request_timeout=None):
+        sent_texts.append(getattr(method, "text", ""))
+        return MagicMock()
+
+    bot.side_effect = fake_call
+
+    def make_update(uid: int, user_text: str, upd_id: int) -> Update:
+        msg = TgMessage(
+            message_id=upd_id,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=uid, type="private"),
+            from_user=TgUser(id=uid, is_bot=False, first_name="Test"),
+            text=user_text,
+        )
+        return Update(update_id=upd_id, message=msg)
+
+    # Admin gets real /stats, /users, /history
+    await dp.feed_update(bot, make_update(777, "/stats", 1))
+    await dp.feed_update(bot, make_update(777, "/users", 2))
+    await dp.feed_update(bot, make_update(777, "/history", 3))
+    # Stranger is blocked on /stats and /users, but CAN use their own /history
+    await dp.feed_update(bot, make_update(12345, "/stats", 4))
+    await dp.feed_update(bot, make_update(12345, "/users", 5))
+    await dp.feed_update(bot, make_update(12345, "/history", 6))
+
+    assert "Статистика бота" in sent_texts[0]
+    assert "Admin User" in sent_texts[1]
+    assert "Тестовое обращение" in sent_texts[2]
+    assert "только администратору" in sent_texts[3]
+    assert "только администратору" in sent_texts[4]
+    assert "нет истории" in sent_texts[5]
+
+    await engine.dispose()
+
 

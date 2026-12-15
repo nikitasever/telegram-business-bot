@@ -36,14 +36,17 @@ class AdminOnlyFilter(BaseFilter):
     """Fail-closed authorization: allows only configured ADMIN_IDS or verified Business owners."""
 
     async def __call__(
-        self, message: Message, session: AsyncSession, config: Config
+        self,
+        message: Message,
+        config: Config,
+        session: AsyncSession | None = None,
     ) -> bool:
         if not message.from_user:
             return False
         user_id = message.from_user.id
         if user_id in config.admin_ids:
             return True
-        if await is_business_owner(session, user_id):
+        if session is not None and await is_business_owner(session, user_id):
             return True
         logger.warning(
             "Unauthorized admin command attempt by user_id=%s (%s): %s",
